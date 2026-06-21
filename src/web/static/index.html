@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Claude Code Remote</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+    <!-- Login Screen -->
+    <div id="login-screen" class="screen active">
+      <div class="login-box">
+        <h1>Claude Remote</h1>
+        <form id="login-form">
+          <input type="password" id="token-input" placeholder="Enter token" required>
+          <button type="submit">Login</button>
+        </form>
+        <p id="login-error" class="error hidden"></p>
+      </div>
+    </div>
+
+    <!-- Sessions Screen -->
+    <div id="sessions-screen" class="screen">
+      <header>
+        <h2>Sessions</h2>
+        <div class="header-actions">
+          <span id="tunnel-status" class="tunnel-status"></span>
+          <button id="tunnel-btn" class="tunnel-btn">Start Tunnel</button>
+          <button id="logout-btn">Logout</button>
+        </div>
+      </header>
+      <div id="sessions-list" class="sessions-list"></div>
+    </div>
+
+    <!-- Chat Screen -->
+    <div id="chat-screen" class="screen">
+      <header class="chat-header">
+        <button id="back-btn">← Sessions</button>
+        <h2 id="chat-title">Chat</h2>
+        <button id="new-chat-btn">New</button>
+      </header>
+      <div id="chat-messages"></div>
+      <form id="chat-form" class="chat-input-area">
+        <input type="text" id="message-input" placeholder="Type a message..." autocomplete="off">
+        <button type="submit">Send</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
