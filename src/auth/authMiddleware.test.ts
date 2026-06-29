@@ -29,7 +29,7 @@ describe('createAuthMiddleware - token mode', () => {
     port: 3000,
     host: 'localhost',
     auth: { type: 'token', token: 'correct-token' },
-    claude: { cliPath: 'claude', configDir: '/tmp', projectsDir: '/tmp/projects', historyFile: '/tmp/h.jsonl' },
+    claude: { cliPath: 'claude', configDir: '/tmp', projectsDir: '/tmp/projects', historyFile: '/tmp/h.jsonl', permissionMode: 'acceptEdits' },
   };
 
   it('rejects requests with no token (401)', async () => {
@@ -65,10 +65,9 @@ describe('createAuthMiddleware - token mode', () => {
     expect(res.body).toEqual({ skipped: true });
   });
 
-  it('skips auth for /chat/stream', async () => {
+  it('no longer whitelists /chat/stream (legacy SSE endpoint removed)', async () => {
     const res = await request(buildApp(config)).get('/api/chat/stream');
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ skipped: true });
+    expect(res.status).toBe(401);
   });
 });
 
@@ -77,7 +76,7 @@ describe('createAuthMiddleware - password mode', () => {
     port: 3000,
     host: 'localhost',
     auth: { type: 'password', username: 'admin' },
-    claude: { cliPath: 'claude', configDir: '/tmp', projectsDir: '/tmp/projects', historyFile: '/tmp/h.jsonl' },
+    claude: { cliPath: 'claude', configDir: '/tmp', projectsDir: '/tmp/projects', historyFile: '/tmp/h.jsonl', permissionMode: 'acceptEdits' },
   };
 
   it('still requires some token to be present', async () => {

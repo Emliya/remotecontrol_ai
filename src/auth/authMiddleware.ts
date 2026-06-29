@@ -4,8 +4,8 @@ import bcrypt from 'bcrypt';
 
 export function createAuthMiddleware(config: ServerConfig) {
   return async (req: Request, res: Response, next: NextFunction) => {
-    // Skip auth for login and SSE stream endpoints
-    if (req.path.startsWith('/auth/login') || req.path.startsWith('/chat/stream')) {
+    // Skip auth only for the login endpoint.
+    if (req.path.startsWith('/auth/login')) {
       return next();
     }
 

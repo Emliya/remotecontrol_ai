@@ -26,6 +26,7 @@ describe('sessionRoutes', () => {
         configDir: tempDir,
         projectsDir: path.join(tempDir, 'projects'),
         historyFile: path.join(tempDir, 'history.jsonl'),
+        permissionMode: 'acceptEdits',
       },
     };
     await fs.mkdir(config.claude.projectsDir, { recursive: true });

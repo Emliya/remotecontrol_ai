@@ -21,7 +21,7 @@ const sessionManager = new SessionManager(config);
 sessionManager.init();  // Fire and forget, errors are logged internally
 
 // Initialize WebSocket manager
-const wsManager = new WSManager(server, ptyManager, config.auth.token || '');
+const wsManager = new WSManager(server, config.auth.token || '');
 
 // Initialize Ngrok manager
 const ngrokManager = new NgrokManager(config);

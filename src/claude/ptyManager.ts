@@ -1,18 +1,39 @@
-import * as pty from 'node-pty';
-import * as fs from 'fs/promises';
-import * as path from 'path';
+import { spawn, ChildProcess } from 'child_process';
 import { EventEmitter } from 'events';
 import { ServerConfig } from '../config';
 
 export interface PtySession {
   id: string;
-  pty: pty.IPty;
+  proc: ChildProcess;
   childPid?: number;
   sessionId?: string;
   projectPath?: string;
-  isResume?: boolean;
 }
 
+export interface RunPrintOptions {
+  message: string;
+  sessionId?: string;
+  projectPath?: string;
+}
+
+export interface RunPrintResult {
+  ptyId: string;
+  /** Resolves with the Claude session_id once the `system/init` event arrives. */
+  sessionId: Promise<string | undefined>;
+}
+
+/**
+ * Drives the Claude Code CLI in headless print mode. Each call to `runPrint`
+ * spawns a fresh `claude --print --output-format stream-json` process for one
+ * conversation turn and streams its NDJSON events out as `stream-event`.
+ *
+ * Multi-turn continuity is preserved with `--resume <sessionId>`; the prompt
+ * cache is reused across these short-lived processes within its TTL, so this is
+ * cost-equivalent to a long-lived interactive process for active chats.
+ *
+ * (The class keeps the name PtyManager and its EventEmitter surface for
+ * compatibility with existing wiring/tests, though it no longer uses a PTY.)
+ */
 export class PtyManager extends EventEmitter {
   private sessions: Map<string, PtySession> = new Map();
   private sessionIdToPtyId: Map<string, string> = new Map();
@@ -27,230 +48,179 @@ export class PtyManager extends EventEmitter {
     return this.sessionIdToPtyId.get(sessionId);
   }
 
-  async spawnInteractive(cwd?: string, sessionId?: string, prompt?: string, persistent = false): Promise<{ ptyId: string; ready: Promise<void> }> {
-    // Check if we already have an active PTY for this sessionId
-    if (sessionId) {
-      const existingPtyId = this.sessionIdToPtyId.get(sessionId);
-      if (existingPtyId && this.sessions.has(existingPtyId)) {
-        console.log(`[PTY] Reusing existing PTY ${existingPtyId} for sessionId=${sessionId}`);
-        const existingSession = this.sessions.get(existingPtyId)!;
-        // Return a ready promise that resolves immediately
-        const ready = Promise.resolve();
-        return { ptyId: existingPtyId, ready };
-      }
-    }
-
+  runPrint(opts: RunPrintOptions): RunPrintResult {
+    const { message, sessionId, projectPath } = opts;
     const ptyId = `pty-${Date.now()}`;
-    console.log(`[PTY] Spawning new PTY, cwd: ${cwd}, sessionId: ${sessionId || 'none'}, prompt: ${prompt ? 'yes' : 'none'}, persistent: ${persistent}`);
 
-    // On Windows, use claude.exe directly
-    let exePath: string;
-    if (process.platform === 'win32') {
-      exePath = 'C:\\Users\\LiZhi\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe';
-    } else {
-      exePath = this.config.claude.cliPath;
-    }
+    const exePath = this.config.claude.cliPath;
+    const mode = this.config.claude.permissionMode;
 
-    // Build arguments
-    const args: string[] = [];
-
-    if (persistent) {
-      // Interactive mode - no --print, Claude stays running waiting for input
-      // Note: --include-partial-messages requires --print, so omit it for persistent mode
-      args.push('--output-format', 'stream-json', '--verbose');
-    } else {
-      // Print mode - single request-response, exits after one response
-      args.push('--print', '--output-format', 'stream-json', '--verbose', '--include-partial-messages');
-    }
-
+    const args: string[] = [
+      '--print',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+      '--permission-mode',
+      mode,
+    ];
     if (sessionId) {
-      // Use --resume to attach to existing session
-      // --session-id fails with "Session already in use" due to internal busy check
+      // --resume attaches to an existing session. --session-id is avoided
+      // because it trips an internal "already in use" busy check.
+      // Guard the value: it's concatenated by the shell when cliPath is a
+      // .cmd shim, so reject anything that isn't a plain session token.
+      if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) {
+        throw new Error(`Invalid sessionId: ${sessionId}`);
+      }
       args.push('--resume', sessionId);
     }
 
-    // For print mode with resume, pass prompt at the end (required by --resume with --print)
-    // For interactive mode, we'll send prompt via sendLine after PTY is ready
-    if (prompt && !persistent) {
-      args.push(prompt);
-    }
+    console.log(
+      `[PTY] runPrint ptyId=${ptyId}, cwd=${projectPath || process.cwd()}, ` +
+        `sessionId=${sessionId || 'new'}, mode=${mode}`
+    );
 
     const env: Record<string, string> = {
       ...process.env,
       CLAUDE_CONFIG_DIR: this.config.claude.configDir,
     };
 
-    const ptyProcess = pty.spawn(exePath, args, {
-      cwd: cwd || process.cwd(),
+    // .cmd/.bat shims must be run through the shell on Windows.
+    const useShell = /\.(cmd|bat)$/i.test(exePath);
+    const proc = spawn(exePath, args, {
+      cwd: projectPath || process.cwd(),
       env,
-      name: 'xterm-256color',
+      shell: useShell,
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
 
     const session: PtySession = {
       id: ptyId,
-      pty: ptyProcess,
-      childPid: ptyProcess.pid,
+      proc,
+      childPid: proc.pid,
       sessionId,
-      projectPath: cwd,
-      isResume: !!sessionId,
+      projectPath,
     };
-
     this.sessions.set(ptyId, session);
     if (sessionId) {
       this.sessionIdToPtyId.set(sessionId, ptyId);
     }
 
-    // Promise that resolves when PTY is ready, rejects if session is busy
-    let resolveReady: () => void;
-    let rejectBusy: (reason: string) => void;
-    const ready = new Promise<void>((resolve, reject) => {
-      resolveReady = resolve;
-      rejectBusy = reject;
+    // Resolve the session id as soon as the init event surfaces it.
+    let resolveSessionId: (id: string | undefined) => void;
+    const sessionIdPromise = new Promise<string | undefined>((resolve) => {
+      resolveSessionId = resolve;
+    });
+    let sessionIdResolved = false;
+    const settleSessionId = (id: string | undefined) => {
+      if (sessionIdResolved) return;
+      sessionIdResolved = true;
+      resolveSessionId(id);
+    };
+
+    // Feed the user message via stdin (avoids arg-length / escaping limits).
+    proc.stdin?.write(message, 'utf8');
+    proc.stdin?.end();
+
+    // setEncoding('utf8') makes the stream decode with a StringDecoder, which
+    // buffers partial multi-byte sequences across chunk boundaries. Without it,
+    // a UTF-8 char (e.g. a 3-byte CJK char) split between two reads would be
+    // corrupted into mojibake.
+    proc.stdout?.setEncoding('utf8');
+
+    // NDJSON line buffering: stdout chunks may split a JSON line across reads.
+    let buffer = '';
+    proc.stdout?.on('data', (chunk: string) => {
+      buffer += chunk;
+      let nl: number;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        this.handleLine(ptyId, session, line, settleSessionId);
+      }
     });
 
-    ptyProcess.onData((data: string) => {
-      console.log(`[PTY ${ptyId}] data: ${JSON.stringify(data.substring(0, 200))}`);
-
-      // Check for "Session already in use" error - this means another Claude CLI
-      // process has this session locked and we should not try to use it
-      if (data.includes('Session ID') && data.includes('already in use')) {
+    proc.stderr?.setEncoding('utf8');
+    proc.stderr?.on('data', (text: string) => {
+      console.log(`[PTY ${ptyId}] stderr: ${text}`);
+      if (text.includes('already in use')) {
         this.emit('session-busy', ptyId, sessionId);
-        rejectBusy('Session is already in use by another process');
-        return;
       }
-
-      // Parse stream-json output
-      const lines = data.split('\n');
-      for (const line of lines) {
-        if (!line.trim()) continue;
-
-        // Check if it's a JSON line (stream-json format)
-        if (line.startsWith('{')) {
-          try {
-            const event = JSON.parse(line);
-            this.emit('stream-event', ptyId, event);
-
-            // For persistent mode, resolve ready when we receive init event
-            if (persistent && event.type === 'system' && event.subtype === 'init') {
-              console.log(`[PTY ${ptyId}] Received init event, ready resolved`);
-              if (!(session as any)._readyResolved) {
-                (session as any)._readyResolved = true;
-                resolveReady();
-              }
-            }
-          } catch {
-            // Not valid JSON, emit as regular output
-            this.emit('output', ptyId, line);
-          }
-        } else {
-          // Non-JSON output (errors, prompts, etc.)
-          this.emit('output', ptyId, line);
-        }
-      }
-
-      // Fallback for persistent mode: if we don't receive init event within timeout,
-      // check if the PTY has received any meaningful output (not just ANSI codes)
-      // This handles the case where --output-format stream-json doesn't work via PTY
-      if (persistent && !(session as any)._readyResolved) {
-        // Check if output looks like it could be a prompt (non-ANSI content)
-        const hasReadableContent = lines.some(line => {
-          if (!line.trim()) return false;
-          // If line has any non-ANSI printable characters, consider it as ready signal
-          const stripped = this.stripAnsi(line);
-          return stripped.length > 0 && /[a-zA-Z0-9]/.test(stripped);
-        });
-
-        if (hasReadableContent) {
-          console.log(`[PTY ${ptyId}] Detected prompt output, ready resolved (fallback)`);
-          (session as any)._readyResolved = true;
-          resolveReady();
-        }
-      }
-
-      // For print mode (non-persistent), resolve ready after 500ms delay
-      if (!persistent && !(session as any)._readyResolved) {
-        (session as any)._readyResolved = true;
-        setTimeout(() => {
-          if (!(session as any)._readyResolved) {
-            (session as any)._readyResolved = true;
-            resolveReady();
-          }
-        }, 500);
-      }
-
-      // Timeout-based fallback for persistent mode: if no init event within 3s, assume ready
-      // This handles PTY scenarios where --output-format stream-json doesn't work
-      if (persistent && !(session as any)._readyResolved) {
-        (session as any)._readyTimeout = setTimeout(() => {
-          if (!(session as any)._readyResolved) {
-            console.log(`[PTY ${ptyId}] Timeout waiting for init event, resolving ready (fallback)`);
-            (session as any)._readyResolved = true;
-            resolveReady();
-          }
-        }, 3000);
-      }
-
     });
 
-    ptyProcess.onExit(async ({ exitCode }) => {
-      console.log(`[PTY ${ptyId}] exited with code ${exitCode}`);
-
-      // Clear ready timeout if set
-      if ((session as any)._readyTimeout) {
-        clearTimeout((session as any)._readyTimeout);
-      }
-
-      try {
-        this.emit('exit', ptyId, exitCode);
-      } catch {
-        // Ignore emit errors
-      }
-
-      // Clean up Claude CLI session registry file if we have the child PID
-      if (session.childPid) {
-        try {
-          const sessionFile = path.join(this.config.claude.configDir, 'sessions', `${session.childPid}.json`);
-          await fs.unlink(sessionFile);
-          console.log(`[PTY ${ptyId}] Cleaned up session registry: ${sessionFile}`);
-        } catch (err) {
-          // File may not exist or already cleaned up - ignore errors
-        }
-      }
-
-      if (sessionId) {
-        this.sessionIdToPtyId.delete(sessionId);
-      }
-      this.sessions.delete(ptyId);
+    proc.on('error', (err) => {
+      console.error(`[PTY ${ptyId}] spawn error: ${err.message}`);
+      // NB: not 'error' — EventEmitter's reserved 'error' event throws when
+      // there is no listener. Surface a synthetic result so the turn ends.
+      this.emit('stream-event', ptyId, {
+        type: 'result',
+        subtype: 'error',
+        is_error: true,
+        result: `Failed to start Claude CLI: ${err.message}`,
+      });
+      settleSessionId(sessionId);
+      this.emit('exit', ptyId, -1);
+      this.cleanup(ptyId, sessionId);
     });
 
-    return { ptyId, ready };
+    proc.on('close', (code) => {
+      // Flush any trailing line without a newline.
+      const last = buffer.trim();
+      if (last) this.handleLine(ptyId, session, last, settleSessionId);
+      buffer = '';
+
+      console.log(`[PTY ${ptyId}] closed with code ${code}`);
+      settleSessionId(session.sessionId || sessionId);
+      this.emit('exit', ptyId, code ?? 0);
+      this.cleanup(ptyId, sessionId);
+    });
+
+    return { ptyId, sessionId: sessionIdPromise };
   }
 
-  async sendInput(ptyId: string, data: string): Promise<void> {
-    const session = this.sessions.get(ptyId);
-    if (session) {
-      session.pty.write(data);
+  private handleLine(
+    ptyId: string,
+    session: PtySession,
+    line: string,
+    settleSessionId: (id: string | undefined) => void
+  ): void {
+    let event: any;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      // Non-JSON line (rare: a stray log). Surface for debugging only.
+      console.log(`[PTY ${ptyId}] non-json: ${line.slice(0, 200)}`);
+      return;
     }
+
+    if (event?.type === 'system' && event.subtype === 'init' && event.session_id) {
+      session.sessionId = event.session_id;
+      if (!this.sessionIdToPtyId.has(event.session_id)) {
+        this.sessionIdToPtyId.set(event.session_id, ptyId);
+      }
+      settleSessionId(event.session_id);
+    }
+
+    this.emit('stream-event', ptyId, event);
   }
 
-  async sendLine(ptyId: string, data: string): Promise<void> {
-    const session = this.sessions.get(ptyId);
-    console.log(`[PTY] sendLine called for ${ptyId}, session found: ${!!session}, data: ${JSON.stringify(data)}`);
-    if (session) {
-      // Wait for initial output to be processed
-      await new Promise(resolve => setTimeout(resolve, 1000));
-      console.log(`[PTY] Writing to ${ptyId}: ${JSON.stringify(data + '\r')}`);
-      session.pty.write(data + '\r');
-    } else {
-      console.log(`[PTY] Session not found for ${ptyId}`);
+  private cleanup(ptyId: string, sessionId?: string): void {
+    if (sessionId && this.sessionIdToPtyId.get(sessionId) === ptyId) {
+      this.sessionIdToPtyId.delete(sessionId);
     }
+    const session = this.sessions.get(ptyId);
+    if (session?.sessionId && this.sessionIdToPtyId.get(session.sessionId) === ptyId) {
+      this.sessionIdToPtyId.delete(session.sessionId);
+    }
+    this.sessions.delete(ptyId);
   }
 
   async kill(ptyId: string): Promise<void> {
     const session = this.sessions.get(ptyId);
     if (session) {
-      session.pty.kill();
-      this.sessions.delete(ptyId);
+      session.proc.kill();
+      this.cleanup(ptyId, session.sessionId);
     }
   }
 
@@ -260,21 +230,5 @@ export class PtyManager extends EventEmitter {
 
   listSessions(): string[] {
     return Array.from(this.sessions.keys());
-  }
-
-  private stripAnsi(text: string): string {
-    return text
-      .replace(/\x1b\[[0-9;]*[a-zA-Z;=<?>!@]/g, '')
-      .replace(/\x1b\[[?][0-9;]*[a-zA-Z]/g, '')
-      .replace(/\x1b\[[012]?K/g, '')
-      .replace(/\x1b\[1C/g, ' ')
-      .replace(/\x1b\[\d+C/g, ' ')
-      .replace(/\x1b\][^\x07]*\x07/g, '')
-      .replace(/\x1b\]([^\x1b]|\x1b(?!\]))*$/gm, '')
-      .replace(/\x1b[cC]/g, '')
-      .replace(/\x1b/g, '')
-      .replace(/\[\?[0-9;]*[a-zA-Z]/g, '')
-      .replace(/\r/g, '')
-      .trim();
   }
 }

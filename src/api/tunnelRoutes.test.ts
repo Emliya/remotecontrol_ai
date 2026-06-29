@@ -15,6 +15,7 @@ function makeConfig(): ServerConfig {
       configDir: '/tmp',
       projectsDir: '/tmp/projects',
       historyFile: '/tmp/h.jsonl',
+      permissionMode: 'acceptEdits',
     },
   };
 }

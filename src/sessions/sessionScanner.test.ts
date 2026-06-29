@@ -21,6 +21,7 @@ describe('SessionScanner', () => {
         projectsDir,
         historyFile: path.join(tempDir, 'history.jsonl'),
         cliPath: 'claude',
+        permissionMode: 'acceptEdits',
       },
       port: 3000,
       host: 'localhost',

@@ -15,11 +15,11 @@ npm start          # Run production build (loads .env via dotenv/config)
 npm test           # Run vitest in watch mode
 npm run test:run   # Run vitest once (CI/non-interactive)
 
-npx vitest run src/api/chatRoutes.test.ts   # Run a single test file
-npx vitest run -t "session-busy"            # Run tests matching a name
+npx vitest run src/websocket/streamParser.test.ts   # Run a single test file
+npx vitest run -t "not truncated"                    # Run tests matching a name
 ```
 
-Tests use **vitest** with `globals: true` (no need to import `describe/it/expect`) and live next to the code as `*.test.ts` / `*.integration.test.ts`. Collaborators (`PtyManager`, `WSManager`, `SessionManager`) are mocked — `PtyManager` is typically stubbed by extending `EventEmitter` so the route's `.on()/.emit()` wiring still type-checks. HTTP routes are tested with `supertest`.
+Tests use **vitest** and live next to the code as `*.test.ts` / `*.integration.test.ts`. Note `tsc` (and `npm run build`) compiles the test files too, so they import `describe/it/expect` from `vitest` even though `globals: true` is set for the runtime. Collaborators (`PtyManager`, `WSManager`, `SessionManager`) are mocked — `PtyManager` is stubbed by extending `EventEmitter` so the route's `.on()/.emit()` wiring still type-checks (its `runPrint` is a `vi.fn`); `WSManager` is a plain object with `startTurn`/`broadcast`. HTTP routes are tested with `supertest`.
 
 ## Architecture
 
@@ -28,18 +28,18 @@ src/
 ├── index.ts           # Express server entry point
 ├── config.ts          # Configuration from environment variables
 ├── auth/
-│   └── authMiddleware.ts # Protects /api/*, skips /auth/login and /chat/stream
+│   └── authMiddleware.ts # Protects /api/*, skips only /auth/login
 ├── api/               # Express route handlers
 │   ├── authRoutes.ts  # POST /login (token/password), GET /status
 │   ├── sessionRoutes.ts # GET / (list), GET /:id/history, POST /:id/resume
-│   ├── chatRoutes.ts  # POST / (spawn PTY), GET /stream (SSE, legacy), DELETE /:chatId
+│   ├── chatRoutes.ts  # POST / (run one print turn), DELETE /:chatId
 │   └── tunnelRoutes.ts   # GET /status, POST /start, POST /stop
 ├── claude/
 │   ├── index.ts       # Exports
-│   └── ptyManager.ts  # node-pty wrapper for Claude Code CLI
+│   └── ptyManager.ts  # Spawns the Claude CLI in headless print mode (child_process)
 ├── websocket/
-│   ├── server.ts      # WebSocket server for real-time updates
-│   └── ansiParser.ts  # Terminal ANSI output parser
+│   ├── server.ts      # WebSocket server for real-time updates (keyed by chatId)
+│   └── streamParser.ts # Single stream-json → ParsedEvent mapper
 ├── sessions/
 │   ├── index.ts       # Exports
 │   ├── sessionScanner.ts  # Reads native ~/.claude/projects/*/*.jsonl
@@ -51,14 +51,13 @@ src/
 
 ### Key Patterns
 
-- **PTY Management**: `PtyManager` spawns Claude Code via node-pty with `--output-format stream-json --verbose`. Two modes: **print** (`--print`, single request-response then exit) and **persistent** (stays running, fed via `sendLine`). Resumes sessions with `--resume <sessionId>`. The `ready` Promise resolves on `system/init` event, readable content, or a 3s timeout fallback. Detects "Session already in use" and emits `session-busy`.
+- **Headless print mode (one process per turn)**: `PtyManager.runPrint()` spawns the Claude CLI via `child_process.spawn` (piped stdio, **not** a PTY) with `--print --output-format stream-json --verbose --include-partial-messages --permission-mode <mode>`. The user message is fed on **stdin**; multi-turn continuity is via `--resume <sessionId>`. Each turn is a fresh short-lived process — the prompt cache is reused across turns within its ~5-min TTL, so this is cost-equivalent to a long-lived process for active chats. stdout is parsed as **NDJSON** (line-buffered across chunks) and re-emitted as `stream-event`; `session_id` is captured from the `system/init` event and exposed via the `runPrint` result promise. **Why not interactive/PTY**: `--output-format stream-json` only works with `--print`; in interactive mode the CLI renders its TUI and the flag is ignored, which is what caused the old output-scraping/truncation bugs.
 - **Two session stores (coexist)**:
   - `sessionScanner.ts` — read-only view of Claude's **native** `~/.claude/projects/<hash>/<sessionId>.jsonl`, grouped by project path, sorted by last active.
   - `sessionManager.ts` — our own `~/.claude/remote-sessions/<id>.json` for messages/status (active/paused/completed/busy). Written async during chat.
-- **Real-time output, two channels**: the frontend uses **WebSocket** (`WSManager`). A **legacy SSE** endpoint `GET /api/chat/stream` still exists in `chatRoutes.ts` (and is still auth-whitelisted in `authMiddleware.ts`) but the UI does not consume it. Prefer WebSocket for new work.
-- **Stream-json parsing, duplicated in 3 places**: `chatRoutes.ts`, `websocket/server.ts`, and `app.js` each maintain their own `parseStreamEvent` / ANSI noise filtering. Keep them in sync when changing event shapes (`MESSAGE`/`THINKING`/`STATUS`/`METADATA`).
-- **ANSI Parsing**: `AnsiParser` strips ANSI codes, detects spinner animations, thinking blocks, and metadata for clean output to web UI.
-- **Auth Middleware**: Protects `/api/*` routes, skips `/auth/login` and `/chat/stream`. Two modes: `token` (plaintext compare, default) and `password` (bcrypt helpers exist in `authMiddleware.ts` but the login flow is only partially wired).
+- **Real-time output (WebSocket, keyed by chatId)**: `chatRoutes` parses each turn's stream-json with `createStreamParser()` and pushes `ParsedEvent`s to `WSManager.broadcast(chatId, evt)`; it also persists the final reply to `sessionManager`. The WS channel is keyed by **chatId** (stable across turns, so a client subscribes once) and keeps a short per-chat replay buffer flushed on `subscribe` — this covers the first-turn race where the client connects just after a turn starts. `startTurn(chatId)` resets the buffer each turn.
+- **Single stream-json parser**: `websocket/streamParser.ts` is the one place that maps real CLI event shapes to UI events. Real shapes (with `--include-partial-messages`): assistant text streams as `{type:"stream_event",event:{type:"content_block_delta",delta:{type:"text_delta",text}}}`; the turn ends with `{type:"result",result:"<full text>"}` → emitted as a `DONE` event. UI event types: `MESSAGE`/`THINKING`/`STATUS`/`METADATA`/`DONE`. (The old `AnsiParser` and the duplicated `parseStreamEvent` copies were removed.)
+- **Auth Middleware**: Protects `/api/*` routes, skips only `/auth/login`. Two modes: `token` (plaintext compare, default) and `password` (bcrypt helpers exist in `authMiddleware.ts` but the login flow is only partially wired).
 
 ### Configuration
 
@@ -68,9 +67,8 @@ Environment variables (see `.env.example`):
 - `AUTH_TOKEN` - Secret token for token auth
 - `AUTH_USERNAME` / `AUTH_PASSWORD_HASH` - For password auth
 - `CLAUDE_CONFIG_DIR` - Claude config directory (default: `~/.claude`)
-- `CLAUDE_CLI_PATH` - Path to `claude` binary (default: `claude`, or the npm `claude.cmd` on Windows)
-
-Note: on Windows, `ptyManager.ts` currently bypasses `CLAUDE_CLI_PATH` and spawns a **hardcoded** `C:\Users\LiZhi\...\claude.exe` path — this breaks for other users/machines and should be reconciled with the config.
+- `CLAUDE_CLI_PATH` - Path to `claude` binary (default: `claude`, or the npm `claude.cmd` on Windows). `ptyManager` runs `.cmd`/`.bat` shims through the shell automatically.
+- `PERMISSION_MODE` - Passed to `claude --permission-mode` for the headless turns. One of `acceptEdits` (default) | `auto` | `bypassPermissions` | `default` | `dontAsk` | `plan`. `acceptEdits` auto-approves file edits while still gating risky Bash; `bypassPermissions` skips all checks (dangerous on a public tunnel). Per-action approval prompts in the UI are not implemented (would need the stream-json bidirectional control protocol).
 
 ### API Routes
 
@@ -81,9 +79,8 @@ Note: on Windows, `ptyManager.ts` currently bypasses `CLAUDE_CLI_PATH` and spawn
 | GET | `/api/sessions` | List native sessions grouped by project |
 | GET | `/api/sessions/:id/history?projectHash=` | Read session history from `.jsonl` |
 | POST | `/api/sessions/:id/resume` | Return history for a resume (no PTY spawn) |
-| POST | `/api/chat` | Spawn/resume a persistent PTY and send a message |
-| GET | `/api/chat/stream?chatId=` | **Legacy** SSE output channel (UI uses WebSocket) |
-| DELETE | `/api/chat/:chatId` | Kill the PTY for a chat |
+| POST | `/api/chat` | Run one headless print turn; returns `{chatId, ptyId, sessionId}` |
+| DELETE | `/api/chat/:chatId` | Kill the process for a chat |
 | GET/POST | `/api/tunnel/{status,start,stop}` | ngrok management |
 
 ### Data Flow
@@ -91,6 +88,6 @@ Note: on Windows, `ptyManager.ts` currently bypasses `CLAUDE_CLI_PATH` and spawn
 1. User authenticates via web UI (`POST /api/auth/login`) → receives token, stored in `localStorage`
 2. Sessions screen loads from native `~/.claude/projects/*/*.jsonl` (`GET /api/sessions`)
 3. User clicks session → UI loads its history (`GET /api/sessions/:id/history`) into the chat screen. **No resume endpoint is called here** — the old `/api/chat/resume` was removed.
-4. User sends the first message → `POST /api/chat` → `PtyManager.spawnInteractive(persistent=true)` with `--resume <sessionId>`, then `sendLine(message)`. Response returns `chatId`/`ptyId`, and the UI opens a WebSocket.
-5. Claude output flows as PTY `stream-event`/`output` → `WSManager` parses stream-json → broadcasts `MESSAGE`/`THINKING`/`STATUS`/`METADATA` to the UI. Messages are also persisted to `sessionManager`.
-6. UI renders messages, collapsible thinking blocks, status indicators, and quick-replies parsed from option lists.
+4. User sends a message → `POST /api/chat` → `PtyManager.runPrint()` spawns `claude --print … [--resume <sessionId>]` and feeds the message on stdin. For a new chat the response waits for the `system/init` event to return the Claude `sessionId` (so the next turn can resume); the UI stores it and opens a WebSocket. Every subsequent message is another `POST /api/chat` (a fresh print turn), not a WS `input`.
+5. `chatRoutes` parses the turn's stream-json (`createStreamParser`) → `WSManager.broadcast(chatId, …)` emits `MESSAGE`(streaming)/`THINKING`/`STATUS`/`METADATA`, then `DONE` (full authoritative text from the `result` event). The final reply is persisted to `sessionManager`.
+6. UI streams assistant text into one bubble per turn, finalizes on `DONE`, and renders collapsible thinking blocks, status indicators, and quick-replies parsed from option lists in the finalized reply.

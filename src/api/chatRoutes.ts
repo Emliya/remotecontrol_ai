@@ -4,7 +4,7 @@ import * as path from 'path';
 import { PtyManager } from '../claude';
 import { ServerConfig } from '../config';
 import { WSManager } from '../websocket/server';
-import { AnsiParser, ParsedEvent } from '../websocket/ansiParser';
+import { createStreamParser, ParsedEvent } from '../websocket/streamParser';
 import { SessionManager } from '../sessions';
 
 interface ChatSession {
@@ -13,37 +13,7 @@ interface ChatSession {
   remoteSessionId?: string;  // Our internal remote session ID
   projectHash?: string;
   projectPath?: string;
-}
-
-// Convert stream-json events to ParsedEvent format
-export function parseStreamEvent(event: any): ParsedEvent[] {
-  const events: ParsedEvent[] = [];
-
-  if (event.type === 'content_block_start') {
-    const block = event.event?.block;
-    if (block?.type === 'thinking') {
-      events.push({ type: 'THINKING', content: '', done: false });
-    } else if (block?.type === 'tool_use') {
-      const toolName = block.name || 'Tool';
-      events.push({ type: 'STATUS', label: `Using ${toolName}`, completed: false });
-    }
-  } else if (event.type === 'content_block_delta') {
-    const delta = event.event?.delta;
-    if (delta?.type === 'text_delta') {
-      const text = delta.text || '';
-      if (text.trim()) {
-        events.push({ type: 'MESSAGE', role: 'assistant', content: text });
-      }
-    } else if (delta?.type === 'thinking_delta') {
-      const text = delta.thinking || '';
-      events.push({ type: 'THINKING', content: text, done: false });
-    }
-  } else if (event.type === 'content_block_stop') {
-    // Content block completed - flush thinking if needed
-    events.push({ type: 'THINKING', content: '', done: true });
-  }
-
-  return events;
+  detach?: () => void;       // Removes this turn's persistence listeners
 }
 
 // Check if a session exists in Claude's history files
@@ -61,11 +31,6 @@ export function createChatRoutes(config: ServerConfig, ptyManager: PtyManager, w
   const router = Router();
   const activeChats: Map<string, ChatSession> = new Map();
 
-  // Store output handlers and parsers for each chat
-  const outputHandlers: Map<string, (ptyId: string, data: string) => void> = new Map();
-  const streamHandlers: Map<string, (ptyId: string, event: any) => void> = new Map();
-  const parsers: Map<string, AnsiParser> = new Map();
-
   router.post('/', async (req: Request, res: Response) => {
     const { message, sessionId, projectHash, projectPath } = req.body;
 
@@ -73,12 +38,9 @@ export function createChatRoutes(config: ServerConfig, ptyManager: PtyManager, w
       return res.status(400).json({ error: 'Message required' });
     }
 
-    let chatId = req.headers['x-chat-id'] as string;
-
-    console.log(`[Chat] POST message, chatId=${chatId}, sessionId=${sessionId}, spawning new PTY in persistent mode`);
-
-    // If sessionId is provided but doesn't exist in Claude's history, reject
-    // This prevents auto-creating new sessions when user wants to resume
+    // If sessionId is provided but doesn't exist in Claude's history, reject —
+    // this prevents silently spawning a brand-new session when the user meant
+    // to resume one that has since been deleted.
     if (sessionId && projectHash) {
       const exists = await sessionExists(sessionId, projectHash, config);
       if (!exists) {
@@ -87,141 +49,99 @@ export function createChatRoutes(config: ServerConfig, ptyManager: PtyManager, w
       }
     }
 
-    // Use existing chatId if provided, otherwise create new one
-    // Only generate new chatId if this is a genuinely new conversation (no sessionId)
-    if (!chatId) {
-      chatId = sessionId || `chat-${Date.now()}`;
-    }
-    console.log(`[Chat] Creating new session, chatId=${chatId}, sessionId=${sessionId}`);
+    console.log(`[Chat] POST message, sessionId=${sessionId || 'new'}`);
 
-    // Use persistent mode: Claude stays running waiting for input
-    // Pass message as prompt only if resuming (sessionId exists)
-    // For new sessions, we'll send message via sendLine after PTY is ready
-    const { ptyId, ready } = await ptyManager.spawnInteractive(
-      projectPath,
-      sessionId || undefined,
-      sessionId ? message : undefined,
-      true  // persistent = true
-    );
-
-    // Wait for PTY to be ready (or reject if session is busy)
+    // Spawn one headless print-mode turn. Continuity is via --resume.
+    let ptyId: string;
+    let sessionIdPromise: Promise<string | undefined>;
     try {
-      await ready;
-    } catch (err) {
-      console.log(`[Chat] Session ${sessionId} busy: ${err}`);
-      return res.status(409).json({ error: 'Session is already in use by another process' });
+      ({ ptyId, sessionId: sessionIdPromise } = ptyManager.runPrint({
+        message,
+        sessionId: sessionId || undefined,
+        projectPath,
+      }));
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to start turn' });
     }
 
-    // Send message via PTY (for both new sessions and resume)
-    await ptyManager.sendLine(ptyId, message);
-
-    // Find or create a persisted session for tracking
+    // Parse this turn's stream-json into UI events. Until we know the chatId
+    // (it may depend on the session_id from the init event for a new chat),
+    // queue parsed events; once resolved, flush them and broadcast live.
+    const turnParser = createStreamParser();
+    const pending: ParsedEvent[] = [];
+    let chatIdResolved: string | null = null;
     let remoteSessionId: string | undefined;
-    if (sessionId && projectHash) {
-      let persisted = await sessionManager.getSessionBySessionId(sessionId);
-      if (!persisted) {
-        // Create new persisted session
-        persisted = await sessionManager.createSession(sessionId, projectHash, projectPath || '');
-        console.log(`[Chat] Created persisted session ${persisted.id} for Claude session ${sessionId}`);
-      } else {
-        console.log(`[Chat] Found existing persisted session ${persisted.id} for Claude session ${sessionId}`);
-      }
-      remoteSessionId = persisted.id;
 
-      // Add the user message to persisted session
-      await sessionManager.addMessage(remoteSessionId, 'user', message);
-    }
-
-    // Store the chat session for stream endpoint
-    activeChats.set(chatId, { ptyId, sessionId, remoteSessionId, projectPath });
-
-    res.json({ chatId, ptyId });
-  });
-
-  router.get('/stream', (req: Request, res: Response) => {
-    const chatId = req.query.chatId as string;
-    const chatSession = activeChats.get(chatId);
-
-    if (!chatSession) {
-      return res.status(404).json({ error: 'Chat not found' });
-    }
-
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-
-    const parser = new AnsiParser();
-
-    // Buffer for accumulating assistant responses
-    let assistantBuffer = '';
-
-    const onOutput = (ptyId: string, data: string) => {
-      if (ptyId === chatSession.ptyId) {
-        const events = parser.parse(data);
-        for (const event of events) {
-          res.write(`event: output\ndata: ${JSON.stringify(event)}\n\n`);
-        }
-      }
+    const emit = (evt: ParsedEvent) => {
+      if (chatIdResolved) wsManager.broadcast(chatIdResolved, evt);
+      else pending.push(evt);
     };
-
-    const onStreamEvent = (ptyId: string, event: any) => {
-      if (ptyId !== chatSession.ptyId) return;
-
-      const events = parseStreamEvent(event);
-      for (const evt of events) {
-        res.write(`event: output\ndata: ${JSON.stringify(evt)}\n\n`);
-
-        // Persist assistant messages to SessionManager
-        if (chatSession.remoteSessionId && evt.type === 'MESSAGE' && evt.role === 'assistant') {
-          assistantBuffer += evt.content;
-        } else if (chatSession.remoteSessionId && evt.type === 'THINKING' && evt.done && assistantBuffer) {
-          // Thinking block done, save accumulated assistant response
-          sessionManager.addMessage(chatSession.remoteSessionId, 'assistant', assistantBuffer.trim()).catch((err: unknown) => {
+    const onStream = (pid: string, event: any) => {
+      if (pid !== ptyId) return;
+      for (const evt of turnParser.parse(event)) emit(evt);
+      // Persist the authoritative final reply + status when the turn completes.
+      if (event?.type === 'result' && remoteSessionId) {
+        const text = typeof event.result === 'string' ? event.result.trim() : '';
+        if (text) {
+          sessionManager.addMessage(remoteSessionId, 'assistant', text).catch((err: unknown) => {
             console.error('[Chat] Failed to persist assistant message:', err);
           });
-          assistantBuffer = '';
         }
-      }
-    };
-
-    const onExit = (ptyId: string, code: number) => {
-      if (ptyId === chatSession.ptyId) {
-        // Flush any remaining buffer on exit
-        if (chatSession.remoteSessionId && assistantBuffer.trim()) {
-          sessionManager.addMessage(chatSession.remoteSessionId, 'assistant', assistantBuffer.trim()).catch((err: unknown) => {
-            console.error('[Chat] Failed to persist final assistant message:', err);
-          });
-        }
-        // Update session status to completed
-        if (chatSession.remoteSessionId) {
-          sessionManager.updateStatus(chatSession.remoteSessionId, 'completed').catch((err: unknown) => {
-            console.error('[Chat] Failed to update session completed status:', err);
-          });
-        }
-        res.write(`event: exit\ndata: ${JSON.stringify({ code })}\n\n`);
-      }
-    };
-
-    ptyManager.on('output', onOutput);
-    ptyManager.on('stream-event', onStreamEvent);
-    ptyManager.on('exit', onExit);
-
-    // Listen for session-busy events from PTY
-    const onSessionBusy = (_ptyId: string, _sessionId?: string) => {
-      if (chatSession.remoteSessionId) {
-        sessionManager.updateStatus(chatSession.remoteSessionId, 'busy').catch((err: unknown) => {
-          console.error('[Chat] Failed to update session busy status:', err);
+        sessionManager.updateStatus(remoteSessionId, 'completed').catch((err: unknown) => {
+          console.error('[Chat] Failed to update session status:', err);
         });
       }
     };
-    ptyManager.on('session-busy', onSessionBusy);
-
-    req.on('close', () => {
-      ptyManager.off('output', onOutput);
-      ptyManager.off('stream-event', onStreamEvent);
+    const onExit = (pid: string) => {
+      if (pid === ptyId) detach();
+    };
+    const detach = () => {
+      ptyManager.off('stream-event', onStream);
       ptyManager.off('exit', onExit);
-      ptyManager.off('session-busy', onSessionBusy);
+    };
+    ptyManager.on('stream-event', onStream);
+    ptyManager.on('exit', onExit);
+
+    // For a new chat we must learn the Claude-assigned session id (from the
+    // init event) so the client can resume on the next turn. Bounded so a
+    // stalled spawn can't hang the request.
+    let claudeSessionId: string | undefined = sessionId || undefined;
+    if (!claudeSessionId) {
+      claudeSessionId = await Promise.race([
+        sessionIdPromise,
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 20000)),
+      ]);
+    }
+
+    const chatId = (req.headers['x-chat-id'] as string) || claudeSessionId || `chat-${Date.now()}`;
+
+    // Find or create a persisted session for tracking (best-effort).
+    if (claudeSessionId && projectHash) {
+      let persisted = await sessionManager.getSessionBySessionId(claudeSessionId);
+      if (!persisted) {
+        persisted = await sessionManager.createSession(claudeSessionId, projectHash, projectPath || '');
+      }
+      remoteSessionId = persisted.id;
+      await sessionManager.addMessage(remoteSessionId, 'user', message);
+      await sessionManager.updateStatus(remoteSessionId, 'active');
+    }
+
+    // Open the replay buffer for this turn, then flush anything parsed so far.
+    wsManager.startTurn(chatId);
+    chatIdResolved = chatId;
+    for (const evt of pending) wsManager.broadcast(chatId, evt);
+    pending.length = 0;
+
+    activeChats.set(chatId, {
+      ptyId,
+      sessionId: claudeSessionId,
+      remoteSessionId,
+      projectHash,
+      projectPath,
+      detach,
     });
+
+    res.json({ chatId, ptyId, sessionId: claudeSessionId });
   });
 
   router.delete('/:chatId', (req: Request, res: Response) => {
@@ -229,25 +149,9 @@ export function createChatRoutes(config: ServerConfig, ptyManager: PtyManager, w
     const chatSession = activeChats.get(chatId);
 
     if (chatSession) {
+      chatSession.detach?.();
       ptyManager.kill(chatSession.ptyId);
       activeChats.delete(chatId);
-
-      // Remove output handler and parser
-      const handler = outputHandlers.get(chatId);
-      if (handler) {
-        ptyManager.off('output', handler);
-        outputHandlers.delete(chatId);
-      }
-
-      // Remove stream handler
-      const streamHandler = streamHandlers.get(chatId);
-      if (streamHandler) {
-        ptyManager.off('stream-event', streamHandler);
-        streamHandlers.delete(chatId);
-      }
-
-      // Clean up parser
-      parsers.delete(chatId);
     }
 
     res.json({ success: true });

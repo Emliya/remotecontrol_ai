@@ -1,144 +1,54 @@
 import { Server as HttpServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { PtyManager } from '../claude';
-import { AnsiParser, ParsedEvent } from './ansiParser';
+import { ParsedEvent } from './streamParser';
 
 interface WSClient {
   id: string;
   ws: WebSocket;
   chatId?: string;
-  ptyId?: string;  // PTY ID for this client's chat session
 }
 
+const MAX_BUFFERED_EVENTS = 2000;
+
+/**
+ * Real-time display channel for chat turns.
+ *
+ * Events are keyed by `chatId` (stable across a conversation) rather than the
+ * per-turn process id, so a client subscribes once and keeps receiving updates
+ * across turns. chatRoutes parses each print-mode turn's stream-json into
+ * ParsedEvents and pushes them here via `broadcast`. A short per-chat buffer is
+ * replayed on `subscribe` so a client that connects slightly after a turn has
+ * started (the common first-message case) doesn't miss the opening events.
+ */
 export class WSManager {
   private wss: WebSocketServer;
   private clients: Map<string, WSClient> = new Map();
-  private ptyManager: PtyManager;
   private authToken: string;
+  private buffers: Map<string, ParsedEvent[]> = new Map();
 
-  constructor(server: HttpServer, ptyManager: PtyManager, authToken: string) {
-    this.ptyManager = ptyManager;
+  constructor(server: HttpServer, authToken: string) {
     this.authToken = authToken;
     this.wss = new WebSocketServer({ server });
 
     this.wss.on('connection', (ws) => {
-      const clientId = `ws-${Date.now()}`;
+      const clientId = `ws-${Date.now()}-${Math.round(performance.now())}`;
       const client: WSClient = { id: clientId, ws };
       this.clients.set(clientId, client);
-
       console.log(`[WS] Client connected: ${clientId}, total: ${this.clients.size}`);
-
-      // Set up PTY event forwarding
-      this.setupPtyForwarding(clientId);
 
       ws.on('message', (data) => {
         try {
-          const msg = JSON.parse(data.toString());
-          this.handleMessage(clientId, msg);
+          this.handleMessage(clientId, JSON.parse(data.toString()));
         } catch (err) {
           console.error('[WS] Invalid message:', err);
         }
       });
 
       ws.on('close', () => {
-        console.log(`[WS] Client disconnected: ${clientId}, total: ${this.clients.size}`);
-        this.cleanupPtyForwarding(clientId);
         this.clients.delete(clientId);
+        console.log(`[WS] Client disconnected: ${clientId}, total: ${this.clients.size}`);
       });
     });
-  }
-
-  private setupPtyForwarding(clientId: string): void {
-    const client = this.clients.get(clientId);
-    if (!client || !client.ptyId) return;
-
-    const parser = new AnsiParser();
-    const clientPtyId = client.ptyId;
-
-    const onOutput = (ptyId: string, data: string) => {
-      if (ptyId !== clientPtyId) return;
-
-      const events = parser.parse(data);
-      for (const evt of events) {
-        this.sendToClient(clientId, evt);
-      }
-    };
-
-    const onStreamEvent = (ptyId: string, event: any) => {
-      if (ptyId !== clientPtyId) return;
-
-      // Convert stream-json event to ParsedEvent format
-      const events = this.parseStreamEvent(event);
-      for (const evt of events) {
-        this.sendToClient(clientId, evt);
-      }
-    };
-
-    const onExit = (ptyId: string, code: number) => {
-      if (ptyId !== clientPtyId) return;
-      this.sendToClient(clientId, { type: 'exit', code });
-    };
-
-    // Store handlers for cleanup
-    (client as any).ptyHandlers = { onOutput, onStreamEvent, onExit };
-    this.ptyManager.on('output', onOutput);
-    this.ptyManager.on('stream-event', onStreamEvent);
-    this.ptyManager.on('exit', onExit);
-  }
-
-  private parseStreamEvent(event: any): ParsedEvent[] {
-    const events: ParsedEvent[] = [];
-
-    if (event.type === 'content_block_start') {
-      const block = event.event?.block;
-      if (block?.type === 'thinking') {
-        events.push({ type: 'THINKING', content: '', done: false });
-      } else if (block?.type === 'tool_use') {
-        const toolName = block.name || 'Tool';
-        events.push({ type: 'STATUS', label: `Using ${toolName}`, completed: false });
-      }
-    } else if (event.type === 'content_block_delta') {
-      const delta = event.event?.delta;
-      if (delta?.type === 'text_delta') {
-        const text = delta.text || '';
-        if (text.trim() && !this.isMetadata(text)) {
-          events.push({ type: 'MESSAGE', role: 'assistant', content: text });
-        }
-      } else if (delta?.type === 'thinking_delta') {
-        const text = delta.thinking || '';
-        // Filter out metadata from thinking content
-        if (text.trim() && !this.isMetadata(text)) {
-          events.push({ type: 'THINKING', content: text, done: false });
-        }
-      }
-    } else if (event.type === 'content_block_stop') {
-      events.push({ type: 'THINKING', content: '', done: true });
-    }
-
-    return events;
-  }
-
-  private isMetadata(text: string): boolean {
-    const trimmed = text.trim();
-    // Metadata patterns
-    const metaPatterns = [
-      /high\s*[·-]\s*\/effort/i,
-      /shortcuts.*\d+\s*tokens/i,
-      /^\d+\s*tokens?$/i,
-      /^Brewed|Crunched|Processed|Worked|Elucidating|Cogitated|Churned/i,
-    ];
-    return metaPatterns.some(p => p.test(trimmed));
-  }
-
-  private cleanupPtyForwarding(clientId: string): void {
-    const client = this.clients.get(clientId);
-    if (!client || !(client as any).ptyHandlers) return;
-
-    const { onOutput, onStreamEvent, onExit } = (client as any).ptyHandlers;
-    this.ptyManager.off('output', onOutput);
-    this.ptyManager.off('stream-event', onStreamEvent);
-    this.ptyManager.off('exit', onExit);
-    delete (client as any).ptyHandlers;
   }
 
   private handleMessage(clientId: string, msg: any): void {
@@ -147,28 +57,24 @@ export class WSManager {
 
     switch (msg.type) {
       case 'auth':
-        // Authenticate client with token
-        if (msg.token === this.authToken) {
-          client.ws.send(JSON.stringify({ type: 'auth', success: true }));
-        } else {
-          client.ws.send(JSON.stringify({ type: 'auth', success: false, error: 'Invalid token' }));
-        }
+        client.ws.send(
+          JSON.stringify(
+            msg.token === this.authToken
+              ? { type: 'auth', success: true }
+              : { type: 'auth', success: false, error: 'Invalid token' }
+          )
+        );
         break;
 
-      case 'subscribe':
-        // Subscribe to chat session updates
-        this.cleanupPtyForwarding(clientId);
+      case 'subscribe': {
         client.chatId = msg.chatId;
-        client.ptyId = msg.ptyId;  // Store PTY ID directly
-        this.setupPtyForwarding(clientId);
-        break;
-
-      case 'input':
-        // Send input to PTY
-        if (client.chatId && msg.ptyId) {
-          this.ptyManager.sendLine(msg.ptyId, msg.text);
+        // Replay anything buffered for this chat so far (first-turn race).
+        const buffered = this.buffers.get(msg.chatId);
+        if (buffered) {
+          for (const evt of buffered) this.sendToClient(clientId, evt);
         }
         break;
+      }
 
       case 'ping':
         client.ws.send(JSON.stringify({ type: 'pong' }));
@@ -176,7 +82,18 @@ export class WSManager {
     }
   }
 
-  broadcast(chatId: string, data: any): void {
+  /** Reset the replay buffer at the start of a new turn for a chat. */
+  startTurn(chatId: string): void {
+    this.buffers.set(chatId, []);
+  }
+
+  /** Send one parsed event to all subscribers of a chat and buffer it for replay. */
+  broadcast(chatId: string, data: ParsedEvent | Record<string, any>): void {
+    const buf = this.buffers.get(chatId);
+    if (buf) {
+      buf.push(data as ParsedEvent);
+      if (buf.length > MAX_BUFFERED_EVENTS) buf.splice(0, buf.length - MAX_BUFFERED_EVENTS);
+    }
     const msg = JSON.stringify(data);
     for (const client of this.clients.values()) {
       if (client.chatId === chatId && client.ws.readyState === WebSocket.OPEN) {
@@ -185,7 +102,7 @@ export class WSManager {
     }
   }
 
-  sendToClient(clientId: string, data: any): void {
+  private sendToClient(clientId: string, data: any): void {
     const client = this.clients.get(clientId);
     if (client && client.ws.readyState === WebSocket.OPEN) {
       client.ws.send(JSON.stringify(data));

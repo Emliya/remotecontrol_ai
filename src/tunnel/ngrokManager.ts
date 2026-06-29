@@ -1,10 +1,32 @@
 import { spawn, ChildProcess } from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
 import { ServerConfig } from '../config';
 
 export interface TunnelStatus {
   active: boolean;
   url?: string;
   error?: string;
+}
+
+/**
+ * Resolve the ngrok executable. `spawn` without a shell can't resolve the npm
+ * `ngrok.cmd` shim on Windows, so prefer the real binary the npm package drops
+ * in node_modules. Override with NGROK_PATH; falls back to 'ngrok' on PATH.
+ */
+function resolveNgrokPath(): string {
+  if (process.env.NGROK_PATH) return process.env.NGROK_PATH;
+  if (process.platform === 'win32') {
+    const candidates = [
+      path.join(os.homedir(), 'AppData', 'Roaming', 'npm', 'node_modules', 'ngrok', 'bin', 'ngrok.exe'),
+      path.join(process.cwd(), 'node_modules', 'ngrok', 'bin', 'ngrok.exe'),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return 'ngrok';
 }
 
 export class NgrokManager {
@@ -23,9 +45,13 @@ export class NgrokManager {
 
     return new Promise((resolve) => {
       try {
-        this.process = spawn('ngrok', ['http', port.toString()], {
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        // `--log stdout` makes ngrok emit machine-readable log lines (incl. the
+        // public URL) to stdout instead of only rendering the interactive TUI.
+        this.process = spawn(
+          resolveNgrokPath(),
+          ['http', port.toString(), '--log', 'stdout', '--log-format', 'logfmt'],
+          { stdio: ['pipe', 'pipe', 'pipe'] }
+        );
 
         let startupOutput = '';
 
@@ -33,19 +59,16 @@ export class NgrokManager {
           const text = data.toString();
           startupOutput += text;
 
-          // Look for ngrok URL pattern
-          const urlPattern = /ngrok\.io/;
-          if (urlPattern.test(text) && !this.status.url) {
-            // Extract URL from the output
-            const lines = text.split('\n');
-            for (const line of lines) {
-              const match = line.match(/https:\/\/[^\s]+ngrok\.io/);
-              if (match) {
-                this.status = { active: true, url: match[0] };
-                console.log(`[Ngrok] Tunnel established: ${this.status.url}`);
-                resolve(this.status);
-                break;
-              }
+          // Look for an ngrok public URL. Covers legacy (*.ngrok.io) and
+          // current free/paid domains (*.ngrok-free.app, *.ngrok.app).
+          if (!this.status.url) {
+            const match = text.match(
+              /https:\/\/[^\s"']+\.ngrok(?:-free)?\.(?:app|dev|io)/
+            );
+            if (match) {
+              this.status = { active: true, url: match[0] };
+              console.log(`[Ngrok] Tunnel established: ${this.status.url}`);
+              resolve(this.status);
             }
           }
         });
@@ -66,13 +89,26 @@ export class NgrokManager {
           resolve(this.status);
         });
 
-        // Timeout after 10 seconds if no URL found
-        setTimeout(() => {
-          if (!this.status.url) {
+        // Fallback: poll ngrok's local API for the public URL. This is more
+        // reliable than scraping stdout across ngrok versions.
+        const deadline = Date.now() + 10000;
+        const poll = setInterval(async () => {
+          if (this.status.url) {
+            clearInterval(poll);
+            return;
+          }
+          const url = await this.fetchUrlFromApi();
+          if (url) {
+            clearInterval(poll);
+            this.status = { active: true, url };
+            console.log(`[Ngrok] Tunnel established: ${url}`);
+            resolve(this.status);
+          } else if (Date.now() > deadline) {
+            clearInterval(poll);
             this.status = { active: false, error: 'Startup timeout' };
             resolve(this.status);
           }
-        }, 10000);
+        }, 500);
 
       } catch (err: any) {
         this.status = { active: false, error: err.message };
@@ -91,5 +127,20 @@ export class NgrokManager {
 
   getStatus(): TunnelStatus {
     return this.status;
+  }
+
+  /** Query ngrok's local agent API for the active https public URL. */
+  private async fetchUrlFromApi(): Promise<string | undefined> {
+    try {
+      const res = await fetch('http://127.0.0.1:4040/api/tunnels');
+      if (!res.ok) return undefined;
+      const data: any = await res.json();
+      const tunnel = (data.tunnels || []).find((t: any) =>
+        (t.public_url || '').startsWith('https://')
+      );
+      return tunnel?.public_url;
+    } catch {
+      return undefined;
+    }
   }
 }

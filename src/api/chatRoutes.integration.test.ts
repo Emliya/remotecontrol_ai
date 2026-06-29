@@ -3,7 +3,6 @@ import express from 'express';
 import request from 'supertest';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
-import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { createChatRoutes } from './chatRoutes';
@@ -14,29 +13,25 @@ import { SessionManager, PersistedSession } from '../sessions';
 
 // Integration tests for POST/DELETE on /chat using stubbed collaborators.
 // PtyManager is mocked by extending EventEmitter so the route's .on()/.emit()
-// wiring against real PtyManager still type-checks.
+// wiring against the real PtyManager still type-checks.
 
-type SpawnArgs = {
-  cwd?: string;
-  sessionId?: string;
-  prompt?: string;
-  persistent: boolean;
-};
+type RunPrintArgs = { message: string; sessionId?: string; projectPath?: string };
 
 function makeMockPty(overrides: Partial<PtyManager> = {}): PtyManager {
   const emitter = new EventEmitter() as PtyManager;
-  // Bind the EventEmitter methods the route relies on
   const stub = Object.assign(emitter, {
-    spawnInteractive: vi.fn(),
-    sendLine: vi.fn().mockResolvedValue(undefined),
-    sendInput: vi.fn().mockResolvedValue(undefined),
+    runPrint: vi.fn(() => ({ ptyId: 'pty-1', sessionId: Promise.resolve('sess-1') })),
     kill: vi.fn(),
     on: emitter.on.bind(emitter),
     off: emitter.off.bind(emitter),
     emit: emitter.emit.bind(emitter),
     ...overrides,
   });
-  return stub;
+  return stub as PtyManager;
+}
+
+function makeMockWs(): WSManager {
+  return { startTurn: vi.fn(), broadcast: vi.fn() } as unknown as WSManager;
 }
 
 function makeMockSessionManager(overrides: Partial<SessionManager> = {}): SessionManager {
@@ -59,8 +54,16 @@ function makeConfig(): ServerConfig {
       configDir: '/tmp',
       projectsDir: '/tmp/projects',
       historyFile: '/tmp/h.jsonl',
+      permissionMode: 'acceptEdits',
     },
   };
+}
+
+function makeApp(config: ServerConfig, pty: PtyManager, ws: WSManager, sm: SessionManager) {
+  const app = express();
+  app.use(express.json());
+  app.use(createChatRoutes(config, pty, ws, sm));
+  return app;
 }
 
 describe('chatRoutes (integration)', () => {
@@ -72,96 +75,74 @@ describe('chatRoutes (integration)', () => {
 
   it('POST / returns 400 when message is missing', async () => {
     const pty = makeMockPty();
-    const ws = {} as unknown as WSManager;
-    const sm = makeMockSessionManager();
-    const app = express();
-    app.use(express.json());
-    app.use(createChatRoutes(config, pty, ws, sm));
+    const app = makeApp(config, pty, makeMockWs(), makeMockSessionManager());
 
     const res = await request(app).post('/').send({});
     expect(res.status).toBe(400);
-    expect(pty.spawnInteractive).not.toHaveBeenCalled();
+    expect(pty.runPrint).not.toHaveBeenCalled();
   });
 
   it('POST / returns 404 when the referenced session does not exist', async () => {
     const pty = makeMockPty();
-    const ws = {} as unknown as WSManager;
-    const sm = makeMockSessionManager();
-    const app = express();
-    app.use(express.json());
-    app.use(createChatRoutes(config, pty, ws, sm));
+    const app = makeApp(config, pty, makeMockWs(), makeMockSessionManager());
 
-    // config points projectsDir at /tmp/projects/<hash>/<id>.jsonl which doesn't exist
     const res = await request(app).post('/').send({
       message: 'hello',
       sessionId: 'ghost',
       projectHash: 'ghosthash',
     });
     expect(res.status).toBe(404);
-    expect(pty.spawnInteractive).not.toHaveBeenCalled();
+    expect(pty.runPrint).not.toHaveBeenCalled();
   });
 
-  it('POST / returns 409 when the PTY reports the session is busy', async () => {
-    // Build `ready` so the rejection is produced inside a then() callback:
-    // the promise only rejects once something awaits it, which prevents an
-    // unhandled-rejection warning before the route attaches its handler.
+  it('POST / for a new chat returns the Claude session id from init', async () => {
+    const calls: RunPrintArgs[] = [];
     const pty = makeMockPty({
-      spawnInteractive: vi.fn().mockImplementation(async () => ({
-        ptyId: 'pty-1',
-        ready: Promise.resolve().then(() => {
-          throw new Error('Session is already in use by another process');
-        }),
-      })),
-    });
-    const ws = {} as unknown as WSManager;
-    const sm = makeMockSessionManager();
-    const app = express();
-    app.use(express.json());
-    app.use(createChatRoutes(config, pty, ws, sm));
-
-    const res = await request(app).post('/').send({ message: 'hi' });
-    expect(res.status).toBe(409);
-  });
-
-  it('POST / spawns a persistent PTY, sends the line, and returns chatId/ptyId', async () => {
-    const spawnCalls: SpawnArgs[] = [];
-    const pty = makeMockPty({
-      spawnInteractive: vi.fn(async (cwd?: string, sessionId?: string, prompt?: string, persistent = false) => {
-        spawnCalls.push({ cwd, sessionId, prompt, persistent });
-        return { ptyId: 'pty-42', ready: Promise.resolve() };
+      runPrint: vi.fn((opts: RunPrintArgs) => {
+        calls.push(opts);
+        return { ptyId: 'pty-42', sessionId: Promise.resolve('sess-new') };
       }),
     });
-    const ws = {} as unknown as WSManager;
-    const sm = makeMockSessionManager();
-    const app = express();
-    app.use(express.json());
-    app.use(createChatRoutes(config, pty, ws, sm));
+    const ws = makeMockWs();
+    const app = makeApp(config, pty, ws, makeMockSessionManager());
+
+    const res = await request(app).post('/').send({ message: 'hello world' });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ chatId: 'sess-new', ptyId: 'pty-42', sessionId: 'sess-new' });
+    expect(calls[0]).toEqual({ message: 'hello world', sessionId: undefined, projectPath: undefined });
+    expect(ws.startTurn).toHaveBeenCalledWith('sess-new');
+  });
+
+  it('POST / honors an explicit X-Chat-Id header', async () => {
+    const pty = makeMockPty({
+      runPrint: vi.fn(() => ({ ptyId: 'pty-7', sessionId: Promise.resolve('sess-x') })),
+    });
+    const app = makeApp(config, pty, makeMockWs(), makeMockSessionManager());
 
     const res = await request(app)
       .post('/')
       .set('X-Chat-Id', 'chat-custom')
-      .send({ message: 'hello world' });
+      .send({ message: 'hi' });
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ chatId: 'chat-custom', ptyId: 'pty-42' });
-
-    // Spawned in persistent mode
-    expect(spawnCalls[0].persistent).toBe(true);
-    // The message was forwarded to the PTY after readiness
-    expect(pty.sendLine).toHaveBeenCalledWith('pty-42', 'hello world');
+    expect(res.body.chatId).toBe('chat-custom');
+    expect(res.body.sessionId).toBe('sess-x');
   });
 
-  it('POST / persists messages when sessionId + projectHash are provided', async () => {
+  it('POST / resumes and persists when sessionId + projectHash are provided', async () => {
     // Create the session file so sessionExists passes.
     const tmpRoot = path.join(os.tmpdir(), `chat-routes-${Date.now()}`);
-    const tmpProjectsRoot = path.join(tmpRoot, 'projects');
-    const projectDir = path.join(tmpProjectsRoot, 'realhash');
+    const projectDir = path.join(tmpRoot, 'projects', 'realhash');
     fs.mkdirSync(projectDir, { recursive: true });
     fs.writeFileSync(
       path.join(projectDir, 'real.jsonl'),
       JSON.stringify({ type: 'user', message: { content: 'x' } }) + '\n',
     );
-    const localConfig: ServerConfig = { ...config, claude: { ...config.claude, projectsDir: tmpProjectsRoot } };
+    const localConfig: ServerConfig = {
+      ...config,
+      claude: { ...config.claude, projectsDir: path.join(tmpRoot, 'projects') },
+    };
 
     const created: PersistedSession = {
       id: 'remote-1',
@@ -173,17 +154,18 @@ describe('chatRoutes (integration)', () => {
       lastActive: '2024-01-01T00:00:00Z',
       status: 'active',
     };
+    const calls: RunPrintArgs[] = [];
     const pty = makeMockPty({
-      spawnInteractive: vi.fn().mockResolvedValue({ ptyId: 'p1', ready: Promise.resolve() }),
+      runPrint: vi.fn((opts: RunPrintArgs) => {
+        calls.push(opts);
+        return { ptyId: 'p1', sessionId: Promise.resolve('real') };
+      }),
     });
-    const ws = {} as unknown as WSManager;
     const sm = makeMockSessionManager({
       getSessionBySessionId: vi.fn().mockResolvedValue(undefined),
       createSession: vi.fn().mockResolvedValue(created),
     });
-    const app = express();
-    app.use(express.json());
-    app.use(createChatRoutes(localConfig, pty, ws, sm));
+    const app = makeApp(localConfig, pty, makeMockWs(), sm);
 
     const res = await request(app).post('/').send({
       message: 'hi',
@@ -193,22 +175,18 @@ describe('chatRoutes (integration)', () => {
     });
 
     expect(res.status).toBe(200);
+    expect(res.body.sessionId).toBe('real');
+    expect(calls[0]).toEqual({ message: 'hi', sessionId: 'real', projectPath: '/proj' });
     expect(sm.createSession).toHaveBeenCalledWith('real', 'realhash', '/proj');
-    // user message persisted
     expect(sm.addMessage).toHaveBeenCalledWith('remote-1', 'user', 'hi');
   });
 
-  it('DELETE /:chatId kills the PTY and responds success', async () => {
+  it('DELETE /:chatId kills the process and responds success', async () => {
     const pty = makeMockPty({
-      spawnInteractive: vi.fn().mockResolvedValue({ ptyId: 'pty-d', ready: Promise.resolve() }),
+      runPrint: vi.fn(() => ({ ptyId: 'pty-d', sessionId: Promise.resolve('sess-d') })),
     });
-    const ws = {} as unknown as WSManager;
-    const sm = makeMockSessionManager();
-    const app = express();
-    app.use(express.json());
-    app.use(createChatRoutes(config, pty, ws, sm));
+    const app = makeApp(config, pty, makeMockWs(), makeMockSessionManager());
 
-    // Establish the chat first so it exists in activeChats
     await request(app).post('/').set('X-Chat-Id', 'chat-d').send({ message: 'hi' });
 
     const res = await request(app).delete('/chat-d');
@@ -219,11 +197,7 @@ describe('chatRoutes (integration)', () => {
 
   it('DELETE /:chatId for an unknown chatId still returns success', async () => {
     const pty = makeMockPty();
-    const ws = {} as unknown as WSManager;
-    const sm = makeMockSessionManager();
-    const app = express();
-    app.use(express.json());
-    app.use(createChatRoutes(config, pty, ws, sm));
+    const app = makeApp(config, pty, makeMockWs(), makeMockSessionManager());
 
     const res = await request(app).delete('/unknown');
     expect(res.status).toBe(200);

@@ -19,6 +19,7 @@ describe('SessionManager', () => {
         projectsDir: path.join(tempDir, 'projects'),
         historyFile: path.join(tempDir, 'history.jsonl'),
         cliPath: 'claude',
+        permissionMode: 'acceptEdits',
       },
       port: 3000,
       host: 'localhost',
