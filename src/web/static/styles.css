@@ -81,6 +81,9 @@ header {
   justify-content: space-between;
   align-items: center;
   padding: 1rem;
+  padding-top: calc(1rem + env(safe-area-inset-top));
+  padding-left: calc(1rem + env(safe-area-inset-left));
+  padding-right: calc(1rem + env(safe-area-inset-right));
   background: #16213e;
 }
 
@@ -225,7 +228,74 @@ header button {
   justify-content: space-between;
   align-items: center;
   padding: 1rem;
+  padding-top: calc(1rem + env(safe-area-inset-top));
+  padding-left: calc(1rem + env(safe-area-inset-left));
+  padding-right: calc(1rem + env(safe-area-inset-right));
   background: #16213e;
+}
+
+/* Chat status bar (permission mode / project / connection) */
+.chat-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 1rem;
+  padding-left: calc(1rem + env(safe-area-inset-left));
+  padding-right: calc(1rem + env(safe-area-inset-right));
+  background: #14203a;
+  border-bottom: 1px solid #0f3460;
+  font-size: 12px;
+  color: #9fb3c8;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+
+.chat-status-bar::-webkit-scrollbar { display: none; }
+
+.status-chip {
+  background: #0f3460;
+  padding: 2px 8px;
+  border-radius: 10px;
+  color: #cfe6f5;
+}
+
+.conn-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #555;
+  flex: 0 0 auto;
+}
+
+.conn-dot.connected { background: #4ade80; box-shadow: 0 0 6px #4ade80; }
+.conn-dot.disconnected { background: #888; }
+.conn-dot.reconnecting { background: #fbbf24; box-shadow: 0 0 6px #fbbf24; }
+
+/* Chat body wraps the scroll area + the floating scroll-to-bottom button */
+#chat-body {
+  flex: 1;
+  position: relative;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.scroll-bottom-btn {
+  position: absolute;
+  right: 1rem;
+  bottom: 1rem;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(0, 217, 255, 0.9);
+  color: #0a0a15;
+  font-size: 20px;
+  font-weight: bold;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
+  z-index: 5;
 }
 
 .chat-header h2 {
@@ -506,49 +576,58 @@ header button {
   border-bottom-right-radius: 0;
 }
 
-/* Quick Replies */
+/* Quick Replies — full-width stacked option buttons */
 .quick-replies {
   display: flex;
-  flex-wrap: nowrap;
+  flex-direction: column;
   gap: 0.5rem;
   padding: 0.75rem 1rem;
   background: #16213e;
   border-top: 1px solid #0f3460;
-  overflow-x: auto;
+  max-height: 40vh;
+  overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-}
-
-.quick-replies::-webkit-scrollbar {
-  display: none;
 }
 
 .quick-reply-btn {
-  padding: 8px 16px;
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 10px 14px;
   background: linear-gradient(135deg, #0f3460 0%, #16213e 100%);
   color: #eaeaea;
   border: 1px solid #254167;
-  border-radius: 20px;
+  border-radius: 12px;
   font-size: 14px;
+  line-height: 1.4;
   cursor: pointer;
-  transition: all 0.2s;
+  transition: all 0.15s;
+  white-space: normal;
+  word-break: break-word;
+  /* clamp to 2 lines */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .quick-reply-btn:hover {
   background: linear-gradient(135deg, #00d9ff 0%, #00b8d9 100%);
   color: #0a0a15;
   border-color: #00d9ff;
-  transform: translateY(-1px);
 }
 
 .quick-reply-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.98);
 }
 
 /* Chat Input Area */
 .chat-input-area {
   display: flex;
   padding: 1rem;
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+  padding-left: calc(1rem + env(safe-area-inset-left));
+  padding-right: calc(1rem + env(safe-area-inset-right));
   background: #16213e;
   gap: 0.5rem;
   border-top: 1px solid #0f3460;
@@ -574,15 +653,21 @@ header button {
 }
 
 .chat-input-area button {
-  padding: 12px 24px;
+  flex: 0 0 auto;
+  width: 48px;
+  height: 48px;
+  padding: 0;
   border: none;
-  border-radius: 24px;
+  border-radius: 50%;
   background: linear-gradient(135deg, #00d9ff 0%, #00b8d9 100%);
   color: #0a0a15;
   font-weight: bold;
-  font-size: 16px;
+  font-size: 18px;
   cursor: pointer;
   transition: all 0.2s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .chat-input-area button:hover {
@@ -593,6 +678,83 @@ header button {
 .chat-input-area button:active {
   transform: scale(0.95);
 }
+
+/* Markdown rendering inside message bubbles */
+.message-content h1, .message-content h2, .message-content h3 {
+  margin: 0.4rem 0 0.3rem;
+  line-height: 1.3;
+  color: #fff;
+}
+.message-content h1 { font-size: 1.25rem; }
+.message-content h2 { font-size: 1.15rem; }
+.message-content h3 { font-size: 1.05rem; }
+.message-content ul, .message-content ol {
+  margin: 0.3rem 0;
+  padding-left: 1.4rem;
+}
+.message-content li { margin: 0.15rem 0; }
+.message-content blockquote {
+  margin: 0.4rem 0;
+  padding: 0.2rem 0.8rem;
+  border-left: 3px solid #00d9ff;
+  color: #b8c7d6;
+  background: rgba(0, 217, 255, 0.06);
+  border-radius: 4px;
+}
+.message-content > div { margin: 0.1rem 0; }
+
+/* Per-turn tool summary inside .message-meta */
+.tools-used {
+  display: inline-block;
+  margin-left: 0.5rem;
+  color: #7fd1e8;
+}
+
+/* Error / denied-permission block under a bubble */
+.error-block {
+  align-self: flex-start;
+  max-width: 85%;
+  margin: 0.25rem 0 0.25rem 48px;
+  padding: 0.6rem 0.9rem;
+  background: rgba(255, 107, 107, 0.08);
+  border: 1px solid rgba(255, 107, 107, 0.5);
+  border-radius: 10px;
+  color: #ffb4b4;
+  font-size: 13px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.error-block .error-denials { margin-top: 0.25rem; color: #ffd1d1; }
+
+/* Typing indicator (animated dots) */
+.typing-indicator {
+  align-self: flex-start;
+  display: flex;
+  gap: 5px;
+  padding: 0.75rem 1rem;
+  margin-left: 40px;
+  background: linear-gradient(135deg, #1f2b47 0%, #16213e 100%);
+  border-radius: 18px;
+  border-bottom-left-radius: 4px;
+}
+.typing-indicator span {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #00d9ff;
+  opacity: 0.5;
+  animation: typingBounce 1.2s infinite ease-in-out;
+}
+.typing-indicator span:nth-child(2) { animation-delay: 0.15s; }
+.typing-indicator span:nth-child(3) { animation-delay: 0.3s; }
+
+@keyframes typingBounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30% { transform: translateY(-5px); opacity: 1; }
+}
+
+/* Anchor avatars to each message so they don't drift */
+.message { position: relative; }
 
 .hidden {
   display: none !important;

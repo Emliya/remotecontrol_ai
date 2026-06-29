@@ -14,6 +14,11 @@ class App {
     this.quickReplies = [];
     this.isThinking = false;
     this.currentThinking = '';
+    this.streamingEl = null;       // in-progress assistant bubble for the current turn
+    this.streamingText = '';       // accumulated streamed text for that bubble
+    this.turnTools = new Set();     // tools Claude used during the current turn
+    this.permissionMode = null;     // current --permission-mode (from /auth/status)
+    this.autoScroll = true;         // whether to keep pinning the view to the bottom
     this.wsReconnectAttempts = 0;
     this.wsReconnectMax = 5;
 
@@ -26,6 +31,7 @@ class App {
       this.showScreen('sessions-screen');
       this.loadSessions();
       this.checkTunnelStatus();
+      this.loadServerInfo();
     } else {
       this.showScreen('login-screen');
     }
@@ -58,6 +64,24 @@ class App {
     document.getElementById('tunnel-btn').addEventListener('click', () => {
       this.toggleTunnel();
     });
+
+    const scrollBtn = document.getElementById('scroll-bottom-btn');
+    if (scrollBtn) {
+      scrollBtn.addEventListener('click', () => {
+        this.autoScroll = true;
+        this.scrollToBottom(true);
+      });
+    }
+    const messages = document.getElementById('chat-messages');
+    if (messages) {
+      messages.addEventListener('scroll', () => {
+        const nearBottom =
+          messages.scrollHeight - messages.scrollTop - messages.clientHeight < 80;
+        this.autoScroll = nearBottom;
+        const btn = document.getElementById('scroll-bottom-btn');
+        if (btn) btn.classList.toggle('hidden', nearBottom);
+      });
+    }
   }
 
   showScreen(screenId) {
@@ -86,6 +110,7 @@ class App {
         this.showScreen('sessions-screen');
         this.loadSessions();
         this.checkTunnelStatus();
+        this.loadServerInfo();
       } else {
         errorEl.textContent = 'Invalid token';
         errorEl.classList.remove('hidden');
@@ -107,7 +132,9 @@ class App {
   // === Tunnel ===
   async checkTunnelStatus() {
     try {
-      const res = await fetch(`${API_BASE}/tunnel/status`);
+      const res = await fetch(`${API_BASE}/tunnel/status`, {
+        headers: { Authorization: `Bearer ${this.token}` },
+      });
       if (res.ok) {
         const status = await res.json();
         this.updateTunnelUI(status);
@@ -142,12 +169,18 @@ class App {
 
     try {
       if (this.tunnelUrl) {
-        await fetch(`${API_BASE}/tunnel/stop`, { method: 'POST' });
+        await fetch(`${API_BASE}/tunnel/stop`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${this.token}` },
+        });
         this.updateTunnelUI({ active: false });
       } else {
         const res = await fetch(`${API_BASE}/tunnel/start`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.token}`,
+          },
           body: JSON.stringify({}),
         });
         const status = await res.json();
@@ -260,6 +293,7 @@ class App {
     this.messages = [];
     this.clearChatArea();
     this.resetThinkingState();
+    this.updateStatusBar();
     await this.loadChatHistory();
 
     this.hideQuickReplies();
@@ -304,6 +338,7 @@ class App {
     this.messages = [];
     this.clearChatArea();
     this.resetThinkingState();
+    this.updateStatusBar();
     this.hideQuickReplies();
   }
 
@@ -318,6 +353,8 @@ class App {
     if (container) {
       container.innerHTML = '';
     }
+    this.streamingEl = null;
+    this.streamingText = '';
   }
 
   // === WebSocket ===
@@ -334,6 +371,7 @@ class App {
 
     this.ws.onopen = () => {
       console.log('[WS] Connected');
+      this.setConnState('connected');
       if (this.ws) {
         this.ws.send(JSON.stringify({ type: 'auth', token: this.token }));
       }
@@ -351,6 +389,7 @@ class App {
     this.ws.onclose = () => {
       console.log('[WS] Disconnected');
       this.ws = null;
+      this.setConnState('disconnected');
       this.attemptReconnect();
     };
 
@@ -368,6 +407,7 @@ class App {
       return;
     }
     this.wsReconnectAttempts++;
+    this.setConnState('reconnecting');
     const delay = Math.min(1000 * Math.pow(2, this.wsReconnectAttempts - 1), 30000);
     console.log(`[WS] Reconnecting in ${delay}ms (attempt ${this.wsReconnectAttempts})`);
     setTimeout(() => {
@@ -394,6 +434,9 @@ class App {
         if (msg.completed) {
           this.finalizeStatusIndicator();
         } else {
+          // Collect the tool name (label is "Using <Tool>") for the turn summary.
+          const tool = (msg.label || '').replace(/^Using\s+/, '').trim();
+          if (tool) this.turnTools.add(tool);
           this.showStatusIndicator(msg.label);
         }
         break;
@@ -401,8 +444,11 @@ class App {
         if (msg.role === 'user') {
           this.addUserMessage(msg.content);
         } else {
-          this.addAssistantMessage(msg.content);
+          this.appendAssistantChunk(msg.content);
         }
+        break;
+      case 'DONE':
+        this.finalizeAssistantMessage(msg);
         break;
       case 'THINKING':
         if (msg.done) {
@@ -436,327 +482,9 @@ class App {
     }
   }
 
-  // === Output Parsing ===
-  parseOutput(data) {
-    // Clean ANSI codes and parse text
-    let cleanText = this.stripAnsi(data);
-
-    // Skip empty or control-only text
-    if (!cleanText.trim()) return;
-
-    // Detect user input line (starts with "> ")
-    if (cleanText.startsWith('> ')) {
-      const userInput = cleanText.slice(2).trim();
-      if (userInput && userInput.length < 500) {
-        this.addUserMessage(userInput);
-      }
-      return;
-    }
-
-    // Filter out status animations and noise
-    if (this.isStatusAnimation(cleanText)) {
-      const label = this.getStatusAnimationLabel(cleanText);
-      if (label) {
-        this.showStatusIndicator(label);
-      }
-      return;
-    }
-
-    // Filter cursor-positioned thinking fragments (e.g., "15;22Hthinking")
-    if (this.isCursorPositionedText(cleanText)) {
-      return;
-    }
-
-    // Filter single partial word characters (B, m, i, ng, e, etc.) that come from spinner typing
-    if (this.isPartialWord(cleanText)) {
-      return;
-    }
-
-    // Filter spinner-prefixed typing fragments (e.g., "✢El", "✢Elu", "✢Eluc")
-    // These are partial characters being typed after the spinner
-    if (this.isSpinnerFragment(cleanText)) {
-      const label = this.extractSpinnerLabel(cleanText);
-      if (label) {
-        this.showStatusIndicator(label);
-      }
-      return;
-    }
-
-    // Filter out progress bars (lines of dashes)
-    if (this.isProgressBar(cleanText)) {
-      return;
-    }
-
-    // Filter out metadata lines (Brewed, Crunched, tokens, etc.)
-    const metadataResult = this.extractMetadata(cleanText);
-    if (metadataResult.isMetadata) {
-      this.appendMetadata(metadataResult.text);
-      return;
-    }
-
-    // Detect thinking indicators
-    if (cleanText.includes('Thinking') || cleanText.includes('thought') || this.isThinking || /thinking/i.test(cleanText)) {
-      this.handleThinkingOutput(cleanText);
-      return;
-    }
-
-    // Detect option patterns (- 1. xxx or - xxx)
-    if (/^[\-\•]\s*\d+\./.test(cleanText) || /^[\-\•]\s*(?!Thinking)/.test(cleanText)) {
-      this.handleOptionsOutput(cleanText);
-      return;
-    }
-
-    // Otherwise, treat as assistant message
-    if (cleanText.trim()) {
-      this.addToCurrentAssistantMessage(cleanText);
-    }
-  }
-
-  // Get status animation label for display
-  getStatusAnimationLabel(text) {
-    if (/Whirlpooling/i.test(text)) return 'Whirlpooling';
-    if (/Spinning/i.test(text)) return 'Spinning';
-    if (/Brewing/i.test(text)) return 'Brewing';
-    if (/Crunching/i.test(text)) return 'Crunching';
-    if (/thinking/i.test(text)) return 'Thinking';
-    if (/^[·⊹\*✢✶✻✽]+$/.test(text)) return '...';
-    if (/^[·⊹\*✢✶✻✽]+/.test(text)) {
-      const match = text.match(/^[·⊹\*✢✶✻✽]+/);
-      return match ? match[0] : null;
-    }
-    return null;
-  }
-
-  // Check if text is a spinner fragment (spinner + partial typed characters)
-  isSpinnerFragment(text) {
-    // Must start with spinner symbol
-    if (!/^[✢✶✻✽*·]/.test(text)) return false;
-
-    // Get the text after spinner
-    const afterSpinner = text.replace(/^[✢✶✻✽*·]+/, '');
-
-    // If nothing after spinner, it's a pure spinner
-    if (!afterSpinner) return true;
-
-
-    // If the after-spinner text is short (<=10 chars) and looks like partial typing, treat as fragment
-    if (afterSpinner.length <= 10 && /^[a-zA-Z]*$/.test(afterSpinner)) {
-      return true;
-    }
-
-    // Check for known status words being typed (extended list)
-    const knownWords = ['Elucidating', 'Thinking', 'Whirlpooling', 'Spinning', 'Brewing', 'Crunching', 'Propagating', 'Cogitating', 'Evaporating', 'Churning'];
-    for (const word of knownWords) {
-      if (afterSpinner === word.slice(0, afterSpinner.length)) {
-        return true;
-      }
-    }
-
-    return false;
-  }
-
-  // Extract status label from spinner fragment (e.g., "✢El" -> "Elucidating")
-  extractSpinnerLabel(text) {
-    const afterSpinner = text.replace(/^[✢✶✻✽*·]+/, '').trim();
-
-    // Check for known words being typed
-    if (/^El/i.test(afterSpinner)) return 'Elucidating';
-    if (/^Th/i.test(afterSpinner)) return 'Thinking';
-    if (/^Wh/i.test(afterSpinner)) return 'Whirlpooling';
-    if (/^Sp/i.test(afterSpinner)) return 'Spinning';
-    if (/^Br/i.test(afterSpinner)) return 'Brewing';
-    if (/^Cr/i.test(afterSpinner)) return 'Crunching';
-    if (/^Pr/i.test(afterSpinner)) return 'Propagating';
-    if (/^Co/i.test(afterSpinner)) return 'Cogitating';
-    if (/^Ev/i.test(afterSpinner)) return 'Evaporating';
-    if (/^Ch/i.test(afterSpinner)) return 'Churning';
-
-    if (afterSpinner.length <= 3) return '...';
-    return null;
-  }
-
-  // Check if text is a status animation (Whirlpooling, Spinning, etc.)
-  isStatusAnimation(text) {
-    const statusPatterns = [
-      /^[·⊹\*✢✶✻✽]+/, // Leading animation symbols
-      /Whirlpooling/i,
-      /Spinning/i,
-      /Brewing/i,
-      /Crunching/i,
-      /^\s*[·⊹\*✢✶✻✽]+\s*(Spinning|Whirlpooling|Brewing|Crunching)/i,
-     /^[*·⊹✢✶✻✽]+$/,           // Only animation chars
-      /^\s+$/, // Only whitespace
-    ];
-
-    // Also catch thinking spinner fragments: "·thinking" or "✢thinking" etc.
-    if(/^[·⊹\*✢✶✻✽]+thinking$/i.test(text)) return true;
-    if (/^[·⊹\*✢✶✻✽]+\s*thinking$/i.test(text)) return true;
-
-       return statusPatterns.some(p => p.test(text));
-  }
-
-  // Check if text is cursor-positioned (e.g., "15;22Hthinking")
-  isCursorPositionedText(text) {
-    // Pattern: number;numberH followed by text (cursor position command)
-    if (/^\d+;\d+H[a-z]+$/i.test(text)) return true;
-    // Pattern: number;numberH alone
-    if (/^\d+;\d+H$/i.test(text)) return true;
-    // Pattern: just number;numberH
-    if (/^\d+;\d+Hthinking$/i.test(text)) return true;
-    // Pattern: cursor sequence with trailing text like [17;4He
-    if (/^\[\d+;\d+H[a-z]/i.test(text)) return true;
-    return false;
-  }
-
-  // Check if text is a single partial word character from spinner typing
-  isPartialWord(text) {
-    const trimmed = text.trim();
-    // Single character that's a letter or partial word
-    if (trimmed.length <= 2 && /^[a-zA-Z]+$/.test(trimmed)) {
-      // Common partial words from spinner typing: B, m, i, ng, e, etc.
-      const partialWords = ['B', 'm', 'i', 'ng', 'e', 'a', 'u', 'c', 't', 's', 'l', 'r', 'o', 'n'];
-      if (partialWords.includes(trimmed)) {
-        return true;
-      }
-    }
-    // Short alphanumeric fragments (1-3 chars) that look like partial words
-    if (trimmed.length >= 1 && trimmed.length <= 3 && /^[a-zA-Z]+$/.test(trimmed)) {
-      return true;
-    }
-    return false;
-  }
-
-  // Check if text is a progress bar line
-  isProgressBar(text) {
-    // Lines that are mostly dashes with text at the end
-    if (/^[-=]+.*esc to interrupt/.test(text)) return true;
-    if (/esc to interrupt/.test(text)) return true;
-    // Lines of repeated chars that are very long (>50 chars)
-    if (/^[_\-\*=|]{50,}$/.test(text)) return true;
-    // Shortcuts text fragments
-    if (/shortcuts/.test(text)) return true;
-    if (/for shortcuts/.test(text)) return true;
-    // High effort indicator
-    if (/high[\s·-]*effort/i.test(text)) return true;
-    if (/higheffort/i.test(text)) return true;
-    return false;
-  }
-
-  // Extract and filter metadata
-  extractMetadata(text) {
-    // Patterns for metadata we want to extract
-    const metaPatterns = [
-      /(\d+\s*tokens?)/i,           // Token counts
-      /(\d+s\s*·\s*thinking)/i,    // Timing info
-      /(\d+s\s*·\s*(thinking|working))/i,
-      /(Brewed|Crunched|Processed|Worked|Elucidating|Cogitated|Churned).*\d+s/i,
-      /(thought for \d+s)/i,       // "thought for Xs"
-      /^\s*\*\s*Cogitated/, // "* Cogitated for Xs"
-      /high[\s·-]*effort/i,         // High effort indicators
-    ];
-
-    for (const p of metaPatterns) {
-      if (p.test(text)) {
-        return { isMetadata: true, text: text.trim() };
-      }
-    }
-
-    // Filter out lines that are just numbers and symbols
-    if (/^[\d\s\·\*✢✶✻✽]+$/.test(text)) {
-      return { isMetadata: true, text: text.trim() };
-    }
-
-    // Filter pure thinking lines (column-positioned output)
-    if (/^thinking$/i.test(text)) return true;
-
-    // Filter corrupted thinking fragments like "in3thinking"
-    if (/^in\d*thinking$/i.test(text)) return true;
-
-    return { isMetadata: false, text };
-  }
-
-  stripAnsi(text) {
-    // Comprehensive ANSI escape sequence removal
-    return text
-      // CSI sequences: ESC [ ... (letters, numbers, symbols)
-      .replace(/\x1b\[[0-9;]*[a-zA-Z;=<?>!@]/g, '')
-      // CSI private sequences: ESC [ ? ... (common in terminal status)
-      .replace(/\x1b\[[?][0-9;]*[a-zA-Z]/g, '')
-      // OSC sequences: ESC ] ... BEL
-      .replace(/\x1b\][^\x07]*\x07/g, '')
-      // OSC sequences: ESC ] ... ST
-      .replace(/\x1b\]([^\x1b]|\x1b(?!\]))*$/gm, '')
-      // RIS - Reset to initial state
-      .replace(/\x1b[cC]/g, '')
-      // Remove any remaining ESC sequences
-      .replace(/\x1b/g, '')
-      // Remove leftover brackets that form CSI/OSC patterns
-      .replace(/\[\?[0-9;]*[a-zA-Z]/g, '')
-      // Remove carriage returns
-      .replace(/\r/g, '')
-      // Normalize multiple newlines
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
-  }
-
-  handleThinkingOutput(text) {
-    // If text is mostly thinking noise, skip it entirely
-    if (this.isThinkingNoise(text)) {
-      return;
-    }
-
-    // Check if thinking just started
-    if (text.includes('Thinking') || text.match(/正在/i)) {
-      this.isThinking = true;
-      this.currentThinking = '';
-      this.showThinkingBlock();
-    }
-
-    // Accumulate thinking content
-    if (this.isThinking) {
-      this.currentThinking += text + '\n';
-      this.updateThinkingBlock();
-
-      // Check if thinking ended - look for actual response starting
-      if (text.includes('Done') || text.match(/^>.*$/m)) {
-        this.finalizeThinking();
-      }
-    }
-  }
-
-  // Check if text is mostly thinking noise (repetitive thinking fragments)
-  isThinkingNoise(text) {
-    // Pure thinking repetitions
-    if (/^thinking+$/i.test(text)) return true;
-    if (/^thinking[＊*+]+$/i.test(text)) return true;
-
-    // Spinner + thinking fragments: "·thinking", "✢thinking", "✻thinking" etc.
-    if(/^[·⊹\*✢✶✻✽]+\s*thinking$/i.test(text)) return true;
-    if (/^thinking\s*[·⊹\*✢✶✻✽]+$/i.test(text)) return true;
-
-    // Text that is mostly the word "thinking" with minimal other content
-    const thinkingCount = (text.match(/thinking/gi) || []).length;
-    const totalChars = text.replace(/\s/g, '').length;
-    if (thinkingCount > 3 && thinkingCount / totalChars > 0.5) return true;
-
-    // Short fragments that are just thinking variations
-    if (text.length < 20 && /^[a-z]+thinking[a-z]*$/i.test(text)) return true;
-
-    // Fragments with random prefixes/suffixes on thinking
-    if (/^[a-z0-9]+thinking$/i.test(text)) return true;
-    if (/^thinking[a-z0-9]+$/i.test(text)) return true;
-
-    // Corrupted thinking fragments like "in3thinking", "inthinking"
-    if (/^in\d*thinking$/i.test(text)) return true;
-    if (/^think[a-z0-9]+$/i.test(text)) return true;
-
-    return false;
-  }
-
-  finalizeThinking() {
-    this.isThinking = false;
-    this.hideThinkingBlock();
-  }
+  // Output now arrives as clean stream-json events over WebSocket (see
+  // handleWSMessage). The old TUI-scraping parser and its ANSI/spinner
+  // heuristics were removed when the backend moved to print mode.
 
   finalizeThinkingBlock() {
     // Mark thinking as completed (don't hide)
@@ -817,38 +545,42 @@ class App {
     }
   }
 
+  // Only surface quick-reply buttons for genuine option MENUS, not for every
+  // bullet list (explanatory bullets like the permission-mode rundown are long
+  // and shouldn't become tappable buttons). Heuristic: a numbered list, or a
+  // bullet list whose items are short once markdown is stripped.
   handleOptionsOutput(text) {
-    // Extract options from bullet points or numbered list
-    const options = [];
+    const lines = (text || '').split('\n').map(l => l.trim()).filter(Boolean);
 
-    // Match numbered: - 1. xxx, - 2. xxx
-    const numberedMatches = text.matchAll(/[\-\•]\s*(\d+)\.\s*(.+?)(?=\n|$)/g);
-    for (const match of numberedMatches) {
-      options.push({ key: match[1], text: match[2].trim() });
+    const numbered = [];
+    const bulleted = [];
+    for (const line of lines) {
+      let m = line.match(/^(?:[-*]\s*)?(\d+)[.)]\s+(.*)$/);
+      if (m) { numbered.push(this.stripMarkdown(m[2])); continue; }
+      m = line.match(/^[-*•]\s+(.*)$/);
+      if (m) bulleted.push(this.stripMarkdown(m[1]));
     }
 
-    // Match bullet: - xxx (without number)
-    if (options.length === 0) {
-      const bulletMatches = text.matchAll(/[\-\•]\s*(.+?)(?=\n|$)/g);
-      for (const match of bulletMatches) {
-        const text = match[1].trim();
-        if (text && text.length < 50) {
-          options.push({ key: String(options.length + 1), text });
-        }
-      }
+    let opts = [];
+    if (numbered.length >= 2) {
+      opts = numbered.filter(t => t && t.length <= 80);
+    } else if (bulleted.length >= 2) {
+      // Bullets only count as a menu when every item is short.
+      const short = bulleted.filter(t => t && t.length <= 40);
+      if (short.length === bulleted.length) opts = short;
     }
 
-    if (options.length > 0 && options.length <= 6) {
-      this.quickReplies = options;
+    if (opts.length >= 2 && opts.length <= 6) {
+      this.quickReplies = opts.map((t, i) => ({ key: String(i + 1), text: t }));
       this.showQuickReplies();
+    } else {
+      this.hideQuickReplies();
     }
   }
 
   showQuickReplies() {
-    // Remove existing
     const existing = document.getElementById('quick-replies');
     if (existing) existing.remove();
-
     if (this.quickReplies.length === 0) return;
 
     const container = document.createElement('div');
@@ -858,11 +590,9 @@ class App {
     this.quickReplies.forEach(reply => {
       const btn = document.createElement('button');
       btn.className = 'quick-reply-btn';
-      btn.textContent = reply.text.substring(0, 25) + (reply.text.length > 25 ? '...' : '');
+      btn.textContent = reply.text;   // full text; CSS clamps to 2 lines
       btn.title = reply.text;
-      btn.onclick = () => {
-        this.sendQuickReply(reply.key);
-      };
+      btn.onclick = () => this.sendQuickReply(reply.key);
       container.appendChild(btn);
     });
 
@@ -880,6 +610,10 @@ class App {
   sendQuickReplyText(text) {
     this.hideQuickReplies();
     this.addUserMessage(text);
+    // New turn: reset per-turn tool collection and show the typing indicator
+    // until the first streamed token arrives.
+    this.turnTools = new Set();
+    this.showTypingIndicator();
     this.sendMessageToBackend(text);
   }
 
@@ -897,16 +631,23 @@ class App {
         projectHash: this.currentProjectHash,
         projectPath: this.currentProjectPath,
       }),
-    }).then(res => {
+    }).then(async res => {
       if (res.ok) {
-        const data = res.json();
+        const data = await res.json();
+        // Capture the Claude session id so the next turn resumes correctly.
+        if (data.sessionId) this.currentSessionId = data.sessionId;
         if (!this.currentChatId) {
           this.currentChatId = data.chatId;
           this.currentPtyId = data.ptyId;
           this.connectWebSocket(data.chatId, data.ptyId);
         }
+      } else {
+        this.hideTypingIndicator();
+        const data = await res.json().catch(() => ({}));
+        this.renderErrorBlock(data.error || `请求失败 (${res.status})`, []);
       }
     }).catch(() => {
+      this.hideTypingIndicator();
       this.addAssistantMessage('Error: Failed to send message');
     });
   }
@@ -956,6 +697,108 @@ class App {
     this.scrollToBottom();
   }
 
+  // Append a streamed text chunk to the single in-progress assistant bubble,
+  // creating the bubble on the first chunk of a turn.
+  appendAssistantChunk(text) {
+    if (!text) return;
+    this.hideTypingIndicator();
+    this.hideStatusIndicator();
+    if (!this.streamingEl) {
+      const container = document.getElementById('chat-messages');
+      const bubble = document.createElement('div');
+      bubble.className = 'message assistant';
+      bubble.innerHTML = `<div class="message-content"></div><div class="message-meta"></div>`;
+      container.appendChild(bubble);
+      this.streamingEl = bubble;
+      this.streamingText = '';
+    }
+    this.streamingText += text;
+    const content = this.streamingEl.querySelector('.message-content');
+    content.innerHTML = this.formatMarkdown(this.streamingText);
+    this.scrollToBottom();
+  }
+
+  // Finalize the current turn's bubble using the authoritative DONE event.
+  // `meta` carries the full text plus usage/cost/duration/denials.
+  finalizeAssistantMessage(meta) {
+    meta = meta || {};
+    const finalText = meta.text;
+    const text = (finalText && finalText.trim()) ? finalText : this.streamingText;
+    this.hideTypingIndicator();
+
+    let bubble = this.streamingEl;
+    if (bubble) {
+      if (text) {
+        bubble.querySelector('.message-content').innerHTML = this.formatMarkdown(text);
+      } else {
+        bubble.remove();
+        bubble = null;
+      }
+      this.streamingEl = null;
+    } else if (text) {
+      this.addAssistantMessage(text);
+      const c = document.getElementById('chat-messages');
+      bubble = c && c.querySelector('.message.assistant:last-child');
+    }
+    this.streamingText = '';
+
+    if (text) {
+      this.messages.push({ role: 'assistant', content: text });
+      this.handleOptionsOutput(text);
+    }
+
+    // Per-turn metadata footer (tokens / cost / duration / tools).
+    if (bubble) this.renderTurnMeta(bubble, meta);
+
+    // Error / denied-permission highlight, attached below the bubble.
+    const denials = meta.denials || [];
+    if (meta.isError || denials.length) {
+      this.renderErrorBlock(meta.isError ? (text || 'The request did not complete.') : '', denials);
+    }
+
+    this.turnTools = new Set();
+    this.finalizeStatusIndicator();
+    this.scrollToBottom();
+  }
+
+  // Compact "↑in ↓out · cache · $cost · 6.9s · 🔧 tools" line under a bubble.
+  renderTurnMeta(bubble, meta) {
+    const metaEl = bubble.querySelector('.message-meta');
+    if (!metaEl) return;
+    const parts = [];
+    const u = meta.usage;
+    if (u && (u.input || u.output)) parts.push(`↑${this.fmtNum(u.input)} ↓${this.fmtNum(u.output)}`);
+    if (u && u.cacheRead) parts.push(`cache ${this.fmtNum(u.cacheRead)}`);
+    if (typeof meta.costUsd === 'number') parts.push(`$${meta.costUsd.toFixed(meta.costUsd < 1 ? 3 : 2)}`);
+    if (typeof meta.durationMs === 'number') parts.push(`${(meta.durationMs / 1000).toFixed(1)}s`);
+    let html = this.escapeHtml(parts.join(' · '));
+    if (this.turnTools.size) {
+      html += `<span class="tools-used">🔧 ${[...this.turnTools].map(t => this.escapeHtml(t)).join(' · ')}</span>`;
+    }
+    if (html) {
+      metaEl.innerHTML = html;
+      metaEl.classList.add('has-meta');
+    }
+  }
+
+  renderErrorBlock(message, denials) {
+    const container = document.getElementById('chat-messages');
+    const block = document.createElement('div');
+    block.className = 'error-block';
+    let html = '';
+    if (message) html += `<div class="error-msg">⚠️ ${this.escapeHtml(message)}</div>`;
+    if (denials && denials.length) {
+      html += `<div class="error-denials">🚫 被拒绝的工具: ${denials.map(d => this.escapeHtml(d)).join(', ')}</div>`;
+    }
+    block.innerHTML = html;
+    container.appendChild(block);
+  }
+
+  fmtNum(n) {
+    n = n || 0;
+    return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
+  }
+
   appendMetadata(text) {
     const container = document.getElementById('chat-messages');
     let lastMsg = container.querySelector('.message.assistant:last-child');
@@ -997,33 +840,140 @@ class App {
     }
   }
 
+  // Render a useful subset of Markdown. Security: HTML is escaped FIRST, then
+  // markdown tokens are turned into tags, so model output can never inject HTML.
   formatMarkdown(text) {
-    // Simple markdown formatting
-    let html = this.escapeHtml(text);
+    if (!text) return '';
+    // 1. Protect fenced code blocks (```lang ... ```), escaping their content.
+    const blocks = [];
+    let src = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_m, lang, code) => {
+      const cls = lang ? ` class="language-${lang}"` : '';
+      blocks.push(`<pre><code${cls}>${this.escapeHtml(code.replace(/\n$/, ''))}</code></pre>`);
+      return ` BLOCK${blocks.length - 1} `;
+    });
 
-    // Code blocks
-    html = html.replace(/```([\s\S]*?)```/g, '<pre><code>$1</code></pre>');
+    // 2. Escape everything else, then apply block + inline transforms line by line.
+    src = this.escapeHtml(src);
+    const lines = src.split('\n');
+    const out = [];
+    let listType = null; // 'ul' | 'ol'
+    const closeList = () => { if (listType) { out.push(`</${listType}>`); listType = null; } };
 
-    // Inline code
-    html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+    for (let raw of lines) {
+      const block = raw.match(/^ BLOCK(\d+) $/);
+      if (block) { closeList(); out.push(blocks[+block[1]]); continue; }
 
-    // Bold
-    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      const heading = raw.match(/^(#{1,6})\s+(.*)$/);
+      if (heading) {
+        closeList();
+        const lvl = Math.min(heading[1].length, 3);
+        out.push(`<h${lvl}>${this.inlineMd(heading[2])}</h${lvl}>`);
+        continue;
+      }
+      const quote = raw.match(/^&gt;\s?(.*)$/);
+      if (quote) { closeList(); out.push(`<blockquote>${this.inlineMd(quote[1])}</blockquote>`); continue; }
 
-    // Italic
-    html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+      const ol = raw.match(/^\s*\d+\.\s+(.*)$/);
+      const ul = raw.match(/^\s*[-*]\s+(.*)$/);
+      if (ol) {
+        if (listType !== 'ol') { closeList(); out.push('<ol>'); listType = 'ol'; }
+        out.push(`<li>${this.inlineMd(ol[1])}</li>`);
+        continue;
+      }
+      if (ul) {
+        if (listType !== 'ul') { closeList(); out.push('<ul>'); listType = 'ul'; }
+        out.push(`<li>${this.inlineMd(ul[1])}</li>`);
+        continue;
+      }
 
-    // Line breaks
-    html = html.replace(/\n/g, '<br>');
-
-    return html;
+      closeList();
+      if (raw.trim() === '') out.push('<br>');
+      else out.push(`<div>${this.inlineMd(raw)}</div>`);
+    }
+    closeList();
+    return out.join('');
   }
 
-  scrollToBottom() {
+  // Inline markdown on already-escaped text: code, bold, italic, links.
+  inlineMd(s) {
+    return s
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  }
+
+  // Plain-text version of markdown (for quick-reply button labels).
+  stripMarkdown(text) {
+    return (text || '')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/\*([^*]+)\*/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/^#{1,6}\s+/, '')
+      .trim();
+  }
+
+  scrollToBottom(force = false) {
     const container = document.getElementById('chat-messages');
-    if (container) {
-      container.scrollTop = container.scrollHeight;
+    if (!container) return;
+    if (!force && !this.autoScroll) return;
+    container.scrollTop = container.scrollHeight;
+  }
+
+  // === Typing indicator (between send and first streamed token) ===
+  showTypingIndicator() {
+    this.hideTypingIndicator();
+    const container = document.getElementById('chat-messages');
+    if (!container) return;
+    const el = document.createElement('div');
+    el.className = 'typing-indicator';
+    el.id = 'typing-indicator';
+    el.innerHTML = '<span></span><span></span><span></span>';
+    container.appendChild(el);
+    this.autoScroll = true;
+    this.scrollToBottom(true);
+  }
+
+  hideTypingIndicator() {
+    const el = document.getElementById('typing-indicator');
+    if (el) el.remove();
+  }
+
+  // === Status bar ===
+  async loadServerInfo() {
+    try {
+      const res = await fetch(`${API_BASE}/auth/status`, {
+        headers: { Authorization: `Bearer ${this.token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.permissionMode) this.permissionMode = data.permissionMode;
+        this.updateStatusBar();
+      }
+    } catch (err) {
+      console.error('Failed to load server info:', err);
     }
+  }
+
+  updateStatusBar() {
+    const permEl = document.getElementById('perm-mode');
+    if (permEl) {
+      permEl.textContent = this.permissionMode ? `🔐 ${this.permissionMode}` : '';
+      permEl.style.display = this.permissionMode ? '' : 'none';
+    }
+    const projEl = document.getElementById('project-name');
+    if (projEl) {
+      const p = this.currentProjectPath || '';
+      const base = p ? p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '';
+      projEl.textContent = base ? `📁 ${base}` : '';
+      projEl.style.display = base ? '' : 'none';
+    }
+  }
+
+  setConnState(state) {
+    const dot = document.getElementById('conn-dot');
+    if (dot) dot.className = `conn-dot ${state}`;
   }
 
   // === Send Message ===

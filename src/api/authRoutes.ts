@@ -29,7 +29,7 @@ export function createAuthRoutes(config: ServerConfig) {
       req.cookies?.sessionToken;
 
     if (token && (config.auth.type === 'token' ? token === config.auth.token : true)) {
-      res.json({ authenticated: true });
+      res.json({ authenticated: true, permissionMode: config.claude.permissionMode });
     } else {
       res.status(401).json({ authenticated: false });
     }

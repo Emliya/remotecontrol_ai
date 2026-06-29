@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Claude Code Remote</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -40,10 +40,18 @@
         <h2 id="chat-title">Chat</h2>
         <button id="new-chat-btn">New</button>
       </header>
-      <div id="chat-messages"></div>
+      <div id="chat-status-bar" class="chat-status-bar">
+        <span id="conn-dot" class="conn-dot" title="Connection"></span>
+        <span id="perm-mode" class="status-chip"></span>
+        <span id="project-name" class="status-chip"></span>
+      </div>
+      <div id="chat-body">
+        <div id="chat-messages"></div>
+        <button id="scroll-bottom-btn" class="scroll-bottom-btn hidden" title="回到底部">↓</button>
+      </div>
       <form id="chat-form" class="chat-input-area">
         <input type="text" id="message-input" placeholder="Type a message..." autocomplete="off">
-        <button type="submit">Send</button>
+        <button type="submit" class="send-btn" aria-label="Send">➤</button>
       </form>
     </div>
   </div>
