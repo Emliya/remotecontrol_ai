@@ -31,7 +31,7 @@ function makeMockPty(overrides: Partial<PtyManager> = {}): PtyManager {
 }
 
 function makeMockWs(): WSManager {
-  return { startTurn: vi.fn(), broadcast: vi.fn() } as unknown as WSManager;
+  return { startTurn: vi.fn(), broadcast: vi.fn(), dropChat: vi.fn() } as unknown as WSManager;
 }
 
 function makeMockSessionManager(overrides: Partial<SessionManager> = {}): SessionManager {
@@ -179,6 +179,87 @@ describe('chatRoutes (integration)', () => {
     expect(calls[0]).toEqual({ message: 'hi', sessionId: 'real', projectPath: '/proj' });
     expect(sm.createSession).toHaveBeenCalledWith('real', 'realhash', '/proj');
     expect(sm.addMessage).toHaveBeenCalledWith('remote-1', 'user', 'hi');
+  });
+
+  it('persists the assistant reply even when result fires before the session is resolved (fast-turn race)', async () => {
+    const tmpRoot = path.join(os.tmpdir(), `chat-routes-race-${Date.now()}`);
+    const projectDir = path.join(tmpRoot, 'projects', 'realhash');
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, 'real.jsonl'),
+      JSON.stringify({ type: 'user', message: { content: 'x' } }) + '\n',
+    );
+    const localConfig: ServerConfig = {
+      ...config,
+      claude: { ...config.claude, projectsDir: path.join(tmpRoot, 'projects') },
+    };
+    const created: PersistedSession = {
+      id: 'remote-race',
+      sessionId: 'real',
+      projectHash: 'realhash',
+      projectPath: '/proj',
+      messages: [],
+      createdAt: '2024-01-01T00:00:00Z',
+      lastActive: '2024-01-01T00:00:00Z',
+      status: 'active',
+    };
+    // getSessionBySessionId resolves after the 'result' event has already
+    // fired on the pty emitter — simulating a turn that completes before the
+    // route's own persistence bookkeeping catches up.
+    let releaseLookup: () => void;
+    const lookupGate = new Promise<void>((resolve) => { releaseLookup = resolve; });
+    const pty = makeMockPty({
+      runPrint: vi.fn(() => {
+        // Fire the result on the *next* tick, before the POST handler's
+        // getSessionBySessionId await below resolves.
+        queueMicrotask(() => {
+          (pty as any).emit('stream-event', 'p-race', {
+            type: 'result', subtype: 'success', is_error: false, result: 'fast reply',
+          });
+        });
+        return { ptyId: 'p-race', sessionId: Promise.resolve('real') };
+      }),
+    });
+    const sm = makeMockSessionManager({
+      getSessionBySessionId: vi.fn().mockImplementation(async () => {
+        await lookupGate;
+        return undefined;
+      }),
+      createSession: vi.fn().mockResolvedValue(created),
+    });
+    const app = makeApp(localConfig, pty, makeMockWs(), sm);
+
+    const reqPromise = request(app).post('/').send({
+      message: 'hi', sessionId: 'real', projectHash: 'realhash', projectPath: '/proj',
+    });
+    // Let the queued 'result' event fire (race the persistence lookup), then
+    // let the lookup itself resolve.
+    await new Promise((r) => setTimeout(r, 10));
+    releaseLookup!();
+    const res = await reqPromise;
+
+    expect(res.status).toBe(200);
+    expect(sm.addMessage).toHaveBeenCalledWith('remote-race', 'assistant', 'fast reply');
+    expect(sm.updateStatus).toHaveBeenCalledWith('remote-race', 'completed');
+  });
+
+  it('surfaces an error DONE and does not hang when the process exits without a result', async () => {
+    const pty = makeMockPty({
+      runPrint: vi.fn(() => {
+        queueMicrotask(() => (pty as any).emit('exit', 'p-busy', 1));
+        return { ptyId: 'p-busy', sessionId: Promise.resolve('sess-busy') };
+      }),
+    });
+    const ws = makeMockWs();
+    const app = makeApp(config, pty, ws, makeMockSessionManager());
+
+    await request(app).post('/').send({ message: 'hi' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(ws.broadcast).toHaveBeenCalledWith(
+      'sess-busy',
+      expect.objectContaining({ type: 'DONE', isError: true }),
+    );
   });
 
   it('DELETE /:chatId kills the process and responds success', async () => {

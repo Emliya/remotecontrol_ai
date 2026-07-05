@@ -360,7 +360,6 @@ class App {
   // === WebSocket ===
   connectWebSocket(pendingChatId = null, ptyId = null) {
     this.closeWebSocket();
-    this.wsReconnectAttempts = 0;
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}`;
@@ -371,6 +370,9 @@ class App {
 
     this.ws.onopen = () => {
       console.log('[WS] Connected');
+      // Reset backoff only once a connection actually succeeds; resetting on
+      // every connect attempt would defeat the max-attempts cap.
+      this.wsReconnectAttempts = 0;
       this.setConnState('connected');
       if (this.ws) {
         this.ws.send(JSON.stringify({ type: 'auth', token: this.token }));
@@ -465,9 +467,6 @@ class App {
           }
           this.updateThinkingBlock();
         }
-        break;
-      case 'METADATA':
-        this.appendMetadata(msg.text);
         break;
       case 'error':
         this.addAssistantMessage('Error: ' + msg.error);
@@ -682,21 +681,6 @@ class App {
     this.messages.push({ role: 'assistant', content: text });
   }
 
-  addToCurrentAssistantMessage(text) {
-    const container = document.getElementById('chat-messages');
-    let lastMsg = container.querySelector('.message.assistant:last-child');
-
-    if (!lastMsg) {
-      this.addAssistantMessage(text);
-      return;
-    }
-
-    const content = lastMsg.querySelector('.message-content');
-    const existingText = content.textContent;
-    content.innerHTML = this.formatMarkdown(existingText + '\n' + text);
-    this.scrollToBottom();
-  }
-
   // Append a streamed text chunk to the single in-progress assistant bubble,
   // creating the bubble on the first chunk of a turn.
   appendAssistantChunk(text) {
@@ -797,20 +781,6 @@ class App {
   fmtNum(n) {
     n = n || 0;
     return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
-  }
-
-  appendMetadata(text) {
-    const container = document.getElementById('chat-messages');
-    let lastMsg = container.querySelector('.message.assistant:last-child');
-
-    if (lastMsg) {
-      const metaEl = lastMsg.querySelector('.message-meta');
-      if (metaEl) {
-        const existing = metaEl.textContent;
-        metaEl.textContent = existing ? existing + ' · ' + text : text;
-        metaEl.classList.add('has-meta');
-      }
-    }
   }
 
   showStatusIndicator(label) {

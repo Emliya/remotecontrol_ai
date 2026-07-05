@@ -26,7 +26,6 @@ export type ParsedEvent =
   | { type: 'STATUS'; label: string; completed: boolean }
   | { type: 'MESSAGE'; role: 'user' | 'assistant'; content: string; streaming?: boolean }
   | { type: 'THINKING'; content: string; done: boolean }
-  | { type: 'METADATA'; text: string }
   | {
       type: 'DONE';
       text: string;

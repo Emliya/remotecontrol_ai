@@ -9,6 +9,7 @@ interface WSClient {
 }
 
 const MAX_BUFFERED_EVENTS = 2000;
+const MAX_BUFFERED_CHATS = 50;
 
 /**
  * Real-time display channel for chat turns.
@@ -84,7 +85,20 @@ export class WSManager {
 
   /** Reset the replay buffer at the start of a new turn for a chat. */
   startTurn(chatId: string): void {
+    // Bound the number of retained chat buffers (evict oldest, insertion order)
+    // so a long-lived server doesn't accumulate one buffer per chat forever.
+    this.buffers.delete(chatId);
+    while (this.buffers.size >= MAX_BUFFERED_CHATS) {
+      const oldest = this.buffers.keys().next().value;
+      if (oldest === undefined) break;
+      this.buffers.delete(oldest);
+    }
     this.buffers.set(chatId, []);
+  }
+
+  /** Drop a chat's replay buffer (e.g. when the chat is deleted). */
+  dropChat(chatId: string): void {
+    this.buffers.delete(chatId);
   }
 
   /** Send one parsed event to all subscribers of a chat and buffer it for replay. */

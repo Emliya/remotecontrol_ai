@@ -71,29 +71,50 @@ export function createChatRoutes(config: ServerConfig, ptyManager: PtyManager, w
     const pending: ParsedEvent[] = [];
     let chatIdResolved: string | null = null;
     let remoteSessionId: string | undefined;
+    let finalText = '';
+    let sawResult = false;
+    let persisted = false;
 
     const emit = (evt: ParsedEvent) => {
       if (chatIdResolved) wsManager.broadcast(chatIdResolved, evt);
       else pending.push(evt);
     };
+    // Persist the final reply + status once BOTH the result has arrived and the
+    // persisted session is known — either ordering of those two events works.
+    const persistIfReady = () => {
+      if (persisted || !remoteSessionId || !sawResult) return;
+      persisted = true;
+      if (finalText) {
+        sessionManager.addMessage(remoteSessionId, 'assistant', finalText).catch((err: unknown) => {
+          console.error('[Chat] Failed to persist assistant message:', err);
+        });
+      }
+      sessionManager.updateStatus(remoteSessionId, 'completed').catch((err: unknown) => {
+        console.error('[Chat] Failed to update session status:', err);
+      });
+    };
     const onStream = (pid: string, event: any) => {
       if (pid !== ptyId) return;
       for (const evt of turnParser.parse(event)) emit(evt);
-      // Persist the authoritative final reply + status when the turn completes.
-      if (event?.type === 'result' && remoteSessionId) {
-        const text = typeof event.result === 'string' ? event.result.trim() : '';
-        if (text) {
-          sessionManager.addMessage(remoteSessionId, 'assistant', text).catch((err: unknown) => {
-            console.error('[Chat] Failed to persist assistant message:', err);
-          });
-        }
-        sessionManager.updateStatus(remoteSessionId, 'completed').catch((err: unknown) => {
-          console.error('[Chat] Failed to update session status:', err);
-        });
+      if (event?.type === 'result') {
+        sawResult = true;
+        finalText = typeof event.result === 'string' ? event.result.trim() : '';
+        persistIfReady();
       }
     };
     const onExit = (pid: string) => {
-      if (pid === ptyId) detach();
+      if (pid !== ptyId) return;
+      // If the process ended without a result event (session busy, crash, or
+      // an explicit kill), tell the client so it can clear the typing
+      // indicator and surface an error instead of hanging.
+      if (!sawResult) {
+        emit({ type: 'DONE', text: '', isError: true });
+        if (remoteSessionId) {
+          sessionManager.updateStatus(remoteSessionId, 'completed').catch(() => {});
+        }
+      }
+      detach();
+      if (chatIdResolved) activeChats.delete(chatIdResolved);
     };
     const detach = () => {
       ptyManager.off('stream-event', onStream);
@@ -124,6 +145,8 @@ export function createChatRoutes(config: ServerConfig, ptyManager: PtyManager, w
       remoteSessionId = persisted.id;
       await sessionManager.addMessage(remoteSessionId, 'user', message);
       await sessionManager.updateStatus(remoteSessionId, 'active');
+      // The result may already have arrived during the awaits above.
+      persistIfReady();
     }
 
     // Open the replay buffer for this turn, then flush anything parsed so far.
@@ -153,6 +176,7 @@ export function createChatRoutes(config: ServerConfig, ptyManager: PtyManager, w
       ptyManager.kill(chatSession.ptyId);
       activeChats.delete(chatId);
     }
+    wsManager.dropChat(chatId);
 
     res.json({ success: true });
   });

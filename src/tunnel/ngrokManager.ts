@@ -77,20 +77,10 @@ export class NgrokManager {
           console.log(`[Ngrok] stderr: ${data.toString()}`);
         });
 
-        this.process.on('exit', (code) => {
-          console.log(`[Ngrok] exited with code ${code}`);
-          this.process = null;
-          this.status = { active: false, error: `Exited with code ${code}` };
-        });
-
-        this.process.on('error', (err) => {
-          console.error(`[Ngrok] error: ${err.message}`);
-          this.status = { active: false, error: err.message };
-          resolve(this.status);
-        });
-
         // Fallback: poll ngrok's local API for the public URL. This is more
-        // reliable than scraping stdout across ngrok versions.
+        // reliable than scraping stdout across ngrok versions. Cleared on
+        // success, on process exit/error, and at the deadline — whichever
+        // comes first — so it never outlives the process.
         const deadline = Date.now() + 10000;
         const poll = setInterval(async () => {
           if (this.status.url) {
@@ -109,6 +99,25 @@ export class NgrokManager {
             resolve(this.status);
           }
         }, 500);
+
+        this.process.on('exit', (code) => {
+          console.log(`[Ngrok] exited with code ${code}`);
+          clearInterval(poll);
+          this.process = null;
+          if (!this.status.url) {
+            this.status = { active: false, error: `Exited with code ${code}` };
+            resolve(this.status);
+          } else {
+            this.status = { active: false, error: `Exited with code ${code}` };
+          }
+        });
+
+        this.process.on('error', (err) => {
+          console.error(`[Ngrok] error: ${err.message}`);
+          clearInterval(poll);
+          this.status = { active: false, error: err.message };
+          resolve(this.status);
+        });
 
       } catch (err: any) {
         this.status = { active: false, error: err.message };
